@@ -51,6 +51,15 @@ Optional. Missing files hide the line.
 
 Weeks start on Sunday.
 
+## Docs
+
+- [How it works](docs/how-it-works.md)
+- [Data and refresh](docs/data-and-refresh.md)
+
+## Changelog
+
+See [CHANGELOG.md](CHANGELOG.md).
+
 ## License
 
 MIT

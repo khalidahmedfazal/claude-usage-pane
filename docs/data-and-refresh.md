@@ -1,0 +1,39 @@
+# Data and refresh
+
+Last verified: 2026-12-02
+
+## Files written
+
+| Path | Holds |
+|---|---|
+| `~/.claude/usage-pane/ledger-YYYY-MM.json` | Per-day, per-repo tokens and time spans |
+| `~/.claude/usage-pane/scan.json` | Scan state: offsets, recent responses, git repo list, names |
+| `~/.claude/usage-pane/scan.lock` | Which session is scanning, with a heartbeat |
+
+- The mod also keeps session cost history and fetched prices in `$.store`, which survives sessions.
+- Transcripts are only read. No transcript text is stored; the ledger has counts, models, repo paths and times.
+
+## Files read from the repo you work in
+
+| File | Used for |
+|---|---|
+| `CHANGELOG.md` | Warns when changes leave it untouched |
+| `.release-marker` | Last release commit; `feat` / `fix` commits since it give the next version |
+| `.release-config.json` | `versionFile`: where the current version lives |
+| `.announce-marker` | Whether the current version was announced |
+| `~/.claude/handoffs/<YYYY-MM-DD>-<repo-folder>-<purpose>.md` | Newest handoff and its `**Next:**` line |
+
+## Refresh
+
+| What | Every |
+|---|---|
+| Transcript scan | 2 min |
+| Git state (branch, changes, other repos) | 1 min |
+| `git fetch` of the launch repo | 15 min |
+| Clock-driven redraw | 1 min |
+| Price list | 24 h (retry after 1 h on failure) |
+
+## Network
+
+- One host: `raw.githubusercontent.com`, for the price list. Declared in `plugin.json` under `network.hosts`.
+- `git fetch` talks to the repo's own remote.
