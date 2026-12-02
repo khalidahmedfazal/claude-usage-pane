@@ -1,0 +1,149 @@
+import type { EngineInterface } from 'claude-code'
+
+import type { Tokens } from './ledger.js'
+
+// $ per million tokens, in Tokens order: input, output, cache read, cache write 5m, cache write 1h.
+export type Price = [number, number, number, number, number]
+export type PriceTable = Record<string, Price>
+export type StoredPrices = { fetchedAt: number; table: PriceTable }
+
+export const PRICES_URL = 'https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json'
+export const REFRESH_MS = 24 * 3_600_000
+const RETRY_MS = 3_600_000
+// A fetched price this many times off the last good one is dropped as a bad edit upstream.
+export const MAX_CHANGE = 2
+const STORE_PRICES = 'prices'
+const PROVIDER = 'anthropic'
+const MODEL_PREFIX = 'claude-'
+const PER_MILLION = 1e6
+
+const OPUS_4: Price = [5, 25, 0.5, 6.25, 10]
+const SONNET_4: Price = [3, 15, 0.3, 3.75, 6]
+
+export const BUILT_IN: PriceTable = {
+  'claude-fable-5-2': [8, 40, 0.2, 10, 16],
+  'claude-fable-5-1': [10, 50, 0.25, 12.5, 20],
+  'claude-fable-5': [10, 50, 1, 12.5, 20],
+  'claude-opus-5-5': [4, 20, 0.2, 5, 8],
+  'claude-opus-5': OPUS_4,
+  'claude-opus-4-8': OPUS_4,
+  'claude-opus-4-7': OPUS_4,
+  'claude-opus-4-6': OPUS_4,
+  'claude-opus-4-5': OPUS_4,
+  'claude-sonnet-5-5': [2, 10, 0.1, 2.5, 4],
+  'claude-sonnet-5': [2, 10, 0.2, 2.5, 4],
+  'claude-sonnet-4-6': SONNET_4,
+  'claude-sonnet-4-5': SONNET_4,
+  'claude-haiku-5-5': [0.1, 0.5, 0.01, 0.125, 0.2],
+  'claude-haiku-4-5': [1, 5, 0.1, 1.25, 2],
+}
+
+// Exact id, else the longest known id it extends (date suffixes, `[1m]`); unknown → null.
+export function priceFor(model: string, table: PriceTable): Price | null {
+  const id = model.replace(/\[.*$/, '')
+  if (table[id]) return table[id]
+  let best: string | null = null
+  for (const key of Object.keys(table)) {
+    if (id.startsWith(`${key}-`) && (!best || key.length > best.length)) best = key
+  }
+
+  return best ? (table[best] ?? null) : null
+}
+
+export function costOf(tokens: Tokens, price: Price): number {
+  return tokens.reduce((sum, n, i) => sum + (n * (price[i] ?? 0)) / PER_MILLION, 0)
+}
+
+// Cost of a model → tokens map; models with no price add nothing and are listed.
+export function costOfModels(models: Record<string, Tokens>, table: PriceTable): { usd: number; unpriced: string[] } {
+  let usd = 0
+  const unpriced: string[] = []
+  for (const [model, tokens] of Object.entries(models)) {
+    const price = priceFor(model, table)
+    if (price) usd += costOf(tokens, price)
+    else unpriced.push(model)
+  }
+
+  return { usd, unpriced }
+}
+
+type LiteLlmEntry = {
+  litellm_provider?: string
+  input_cost_per_token?: number
+  output_cost_per_token?: number
+  cache_read_input_token_cost?: number
+  cache_creation_input_token_cost?: number
+  cache_creation_input_token_cost_above_1hr?: number
+}
+
+function perMillion(perToken: number): number {
+  return Math.round(perToken * PER_MILLION * 1e6) / 1e6
+}
+
+// Anthropic `claude-*` entries of the LiteLLM price file, per million tokens.
+export function parseLiteLlm(text: string): PriceTable {
+  const out: PriceTable = {}
+  let all: Record<string, LiteLlmEntry>
+  try {
+    all = JSON.parse(text) as Record<string, LiteLlmEntry>
+  } catch {
+    return out
+  }
+  for (const [model, e] of Object.entries(all)) {
+    if (!model.startsWith(MODEL_PREFIX) || e?.litellm_provider !== PROVIDER) continue
+    const input = e.input_cost_per_token
+    const output = e.output_cost_per_token
+    if (!input || !output) continue
+    out[model] = [
+      perMillion(input),
+      perMillion(output),
+      perMillion(e.cache_read_input_token_cost ?? input * 0.1),
+      perMillion(e.cache_creation_input_token_cost ?? input * 1.25),
+      perMillion(e.cache_creation_input_token_cost_above_1hr ?? input * 2),
+    ]
+  }
+
+  return out
+}
+
+function isSane(next: Price, last: Price): boolean {
+  return next.every((n, i) => {
+    const was = last[i] ?? 0
+    if (was === 0 || n === 0) return was === n
+
+    return n / was <= MAX_CHANGE && was / n <= MAX_CHANGE
+  })
+}
+
+// Fetched prices over the last good ones; a model whose price moved past MAX_CHANGE keeps its old price.
+export function mergePrices(last: PriceTable, fetched: PriceTable): PriceTable {
+  const out: PriceTable = { ...last }
+  for (const [model, price] of Object.entries(fetched)) {
+    const was = last[model] ?? priceFor(model, last)
+    if (!was || isSane(price, was)) out[model] = price
+  }
+
+  return out
+}
+
+let current: PriceTable = BUILT_IN
+let lastTry = 0
+
+export function prices(): PriceTable {
+  return current
+}
+
+// Loads the last good table, then fetches a new one when it is a day old (tries at most hourly). Never throws.
+export async function refreshPrices($: EngineInterface, now: number): Promise<void> {
+  const value = (await $.store.get(STORE_PRICES).catch(() => null)) as StoredPrices | null
+  const stored = typeof value?.fetchedAt === 'number' && value.table ? value : null
+  const last: PriceTable = { ...BUILT_IN, ...(stored?.table ?? {}) }
+  current = last
+  if ((stored && now - stored.fetchedAt < REFRESH_MS) || now - lastTry < RETRY_MS) return
+  lastTry = now
+  const res = await $.http.fetch(PRICES_URL).catch(() => null)
+  const fetched = res?.ok ? parseLiteLlm(res.text) : {}
+  if (Object.keys(fetched).length === 0) return
+  current = mergePrices(last, fetched)
+  await $.store.set(STORE_PRICES, { fetchedAt: now, table: current }).catch(() => undefined)
+}

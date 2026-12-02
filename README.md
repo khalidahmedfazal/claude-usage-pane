@@ -1,0 +1,56 @@
+# usage-pane
+
+A Claude Code mod: a pane beside the chat with plan usage, session cost, repo state and token activity.
+
+## Install
+
+In Claude Code:
+
+```
+/plugin install usage-pane --marketplace khalidahmedfazal/claude-usage-pane
+```
+
+From a shell:
+
+```
+claude plugin install usage-pane --marketplace khalidahmedfazal/claude-usage-pane
+```
+
+Open it with `/usage-pane`. `/usage-pane-scan` rescans transcripts now.
+
+## Sections
+
+| Section | Shows |
+|---|---|
+| USAGE | 5-hour and weekly plan limits as rings; the same figures in the status line |
+| SESSION | This session's cost and context use |
+| REPO | Branch, changes, release state and the newest handoff for the launch repo |
+| BRANCHES | Local branches, each against a chosen base |
+| OTHER REPOS | Git repos worked in over the last days, with their branch and change count |
+| ACTIVITY | Tokens, time and estimated cost per repo by day, week, month or year, plus a heatmap |
+
+## How ACTIVITY counts
+
+- Reads `~/.claude/projects/**/*.jsonl` incrementally into `~/.claude/usage-pane/ledger-YYYY-MM.json`.
+- Each response goes to the git repo of its working folder.
+- A plain folder holding repos shows as one group with its repos and a "not in a repo" share.
+- In such a folder, a response moves to the child repo its tool calls name, and stays there until another repo is named.
+- Cost is an estimate from LiteLLM's public price list (`raw.githubusercontent.com`), with built-in prices as the fallback.
+
+## Conventions it reads
+
+Optional. Missing files hide the line.
+
+| File | Used for |
+|---|---|
+| `CHANGELOG.md` | Warns when changes leave it untouched |
+| `.release-marker` | Commit of the last release; `feat` / `fix` commits since it give the next version |
+| `.release-config.json` | `versionFile`: where the current version lives |
+| `.announce-marker` | Whether the current version was announced |
+| `~/.claude/handoffs/<YYYY-MM-DD>-<repo-folder>-<purpose>.md` | Newest handoff for the repo and its `**Next:**` line |
+
+Weeks start on Sunday.
+
+## License
+
+MIT

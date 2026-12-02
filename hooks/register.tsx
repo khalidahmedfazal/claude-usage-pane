@@ -1,0 +1,1131 @@
+import { atom, read, update } from 'claude-code'
+import type { EngineInterface, Register, SessionCost, SessionRateLimit } from 'claude-code'
+
+import type {
+  BranchRow,
+  CostRating,
+  CostView,
+  GitState,
+  Handoff,
+  OtherRepo,
+  RateLimit,
+  Release,
+  SessionFigures,
+} from '../types'
+import {
+  ALERT_COLOR,
+  BRANCH_DAYS,
+  BRANCH_REFS,
+  BRANCH_ROWS,
+  branchChoices,
+  branchFormat,
+  branchRef,
+  parseBranches,
+  UNRELEASED_MERGED,
+  unreleasedCount,
+} from './branches.js'
+import { baseName, durationText, MONTHS, pathKey, PERIODS, tokensText } from './ledger.js'
+import type { Period } from './ledger.js'
+import { prices, refreshPrices } from './prices.js'
+import { HEAT_GLYPHS, HEAT_TERMINAL_COLOR, heatmap, heatmapSvg, recentRepos, repoToday, reposView } from './repos.js'
+import type { HeatCell, Money, RepoRow } from './repos.js'
+import { runScan, sessionLaunchCwd, sessionTranscript, snapshot } from './scanner.js'
+import type { ScanResult } from './scanner.js'
+import { emptyTally, figures, readSession, TTL_1H_MS } from './session.js'
+
+const PANE = 'usage-pane'
+const TITLE = 'Usage'
+const COMMAND = 'usage-pane'
+const COMMAND_SCAN = 'usage-pane-scan'
+const SCAN_EVERY_MS = 2 * 60_000
+
+const KIND_SESSION = 'five_hour'
+const KIND_WEEKLY = 'seven_day'
+const FABLE_PATTERN = /fable/i
+
+const HOUR_MS = 3_600_000
+const WEEK_MS = 7 * 24 * HOUR_MS
+const GIT_REFRESH_MS = 60_000
+const GIT_TIMEOUT_MS = 5_000
+// Background fetch so teammates' new origin branches show; never prompts for a login.
+const FETCH_EVERY_MS = 15 * 60_000
+const FETCH_TIMEOUT_MS = 60_000
+const FETCH_ARGS = ['fetch', '--prune', '--no-tags', '--quiet', 'origin']
+const NO_PROMPT_ENV = { GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' }
+// Background status must not take index.lock from a session that is committing.
+const STATUS_ARGS = ['--no-optional-locks', 'status', '--porcelain']
+const BASE_FALLBACKS = ['master', 'main']
+const ORIGIN_PREFIX = /^origin\//
+const TICK_MS = 60_000
+// Cache line turns to a warning in the last fifth of its life.
+const CACHE_SOON_SHARE = 0.2
+const OTHER_REPOS = 5
+const OTHER_DAYS = 7
+
+const RING_PX = 92
+const RING_STROKE = 9.5
+const COLOR_TRACK = '#8888884d'
+const COLOR_OK = '#3fa66b'
+const COLOR_WARN = '#d9a020'
+const COLOR_HIGH = '#d9534f'
+const WARN_AT = 50
+const HIGH_AT = 80
+const CONTEXT_WARN_AT = 85
+
+const SECTION_USAGE = 'USAGE'
+const SECTION_SESSION = 'SESSION'
+const SECTION_REPO = 'REPO'
+const SECTION_ACTIVITY = 'ACTIVITY'
+const SECTION_OTHER = 'OTHER REPOS'
+const SECTION_BRANCHES = 'BRANCHES'
+// Top-level section outline; VS Code draws dim and default borders alike, so a set grey stands out.
+const SECTION_BORDER = '#6B6B6B'
+const KEY_BRANCHES = 'repo-branches'
+const KEY_COMPARE = 'repo-compare'
+const CLEAN = 'clean'
+const SHOW = 'Show'
+const HIDE = 'Hide'
+const DETACHED = 'detached'
+
+const REPO_ROWS = 8
+const HEAT_WEEKS = 26
+// Terminal heatmap: two cells per day, plus room for the frame.
+const HEAT_CELL = 2
+const HEAT_MARGIN = 6
+const PERIOD_LABEL: Record<Period, string> = { day: 'Day', week: 'Week', month: 'Month', year: 'Year', all: 'All' }
+const PERIOD_HOTKEY: Record<Period, string> = { day: 'd', week: 'w', month: 'm', year: 'y', all: 'a' }
+const HOTKEY_PREV = 'p'
+const HOTKEY_NEXT = 'n'
+const KEY_PREV = 'repos-prev'
+const KEY_NEXT = 'repos-next'
+const KEY_MORE = 'repos-more'
+
+const CHANGELOG = 'CHANGELOG.md'
+const RELEASE_MARKER = '.release-marker'
+const ALERT_DOT = '●'
+// Off-terminal spacing: half a cell between groups and between two-line rows.
+const ROW_GAP = 0.5
+// Between the dropdown and the summary line.
+const BRANCH_HEADER_GAP = 0.25
+// Between ACTIVITY rows (a workspace with its repos counts as one).
+const REPO_GROUP_GAP = 0.125
+const ANNOUNCE_MARKER = '.announce-marker'
+const RELEASE_CONFIG = '.release-config.json'
+const FEAT_SUBJECT = /^feat(ure)?(\([^)]*\))?!?:/
+const FIX_SUBJECT = /^(fix|hotfix|perf)(\([^)]*\))?!?:/
+const HANDOFFS_DIR = 'handoffs'
+const CLAUDE_HOME = /^(.*[\\/]\.claude)[\\/]/
+const NEXT_LINE = /^\*\*Next:\*\*\s*(.+)$/m
+const NEXT_MAX = 160
+const VERSION_PATTERNS = [/<VersionPrefix>([^<]+)<\/VersionPrefix>/, /"version"\s*:\s*"([^"]+)"/]
+
+const DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat']
+
+// Bump a tag when its value's fields change: it drops what an older version stored.
+const limits = atom({ plugin: 'usage-pane', key: 'limits' } as const, [], { shape: 'limits-1' })
+const contextPercent = atom({ plugin: 'usage-pane', key: 'contextPercent' } as const, null, {
+  shape: 'context-1',
+})
+const git = atom({ plugin: 'usage-pane', key: 'git' } as const, null, { shape: 'git-6' })
+const session = atom({ plugin: 'usage-pane', key: 'session' } as const, null, { shape: 'session-1' })
+const others = atom({ plugin: 'usage-pane', key: 'others' } as const, [], { shape: 'others-1' })
+const branchesExpanded = atom({ plugin: 'usage-pane', key: 'branchesExpanded' } as const, false, {
+  shape: 'expanded-1',
+})
+const compareTo = atom({ plugin: 'usage-pane', key: 'compareTo' } as const, null, { shape: 'compare-1' })
+const tick = atom({ plugin: 'usage-pane', key: 'tick' } as const, 0, { shape: 'tick-1' })
+const cost = atom({ plugin: 'usage-pane', key: 'cost' } as const, null, { shape: 'cost-1' })
+const reposPeriod = atom({ plugin: 'usage-pane', key: 'reposPeriod' } as const, 'day', { shape: 'period-1' })
+const reposOffset = atom({ plugin: 'usage-pane', key: 'reposOffset' } as const, 0, { shape: 'offset-1' })
+const reposExpanded = atom({ plugin: 'usage-pane', key: 'reposExpanded' } as const, false, { shape: 'expanded-1' })
+const ledgerRev = atom({ plugin: 'usage-pane', key: 'ledgerRev' } as const, 0, { shape: 'rev-1' })
+
+// Cross-session cost history in $.store: [sessionId, usd][], newest last.
+const STORE_COST_HISTORY = 'costHistory'
+const HISTORY_MAX = 200
+const HISTORY_MIN_USD = 0.1
+const LEARN_AFTER = 10
+const FIXED_LOW_USD = 5
+const FIXED_HIGH_USD = 20
+const LOW_OF_MEDIAN = 0.5
+const HIGH_OF_MEDIAN = 2
+const RATING_COLOR: Record<CostRating, string> = { Low: 'success', Typical: 'text', High: ALERT_COLOR }
+
+type CostEntry = [string, number]
+
+function isCostEntry(value: unknown): value is CostEntry {
+  return Array.isArray(value) && typeof value[0] === 'string' && typeof value[1] === 'number'
+}
+
+function median(values: number[]): number {
+  const sorted = [...values].sort((a, b) => a - b)
+  const mid = Math.floor(sorted.length / 2)
+
+  return sorted.length % 2 ? (sorted[mid] ?? 0) : ((sorted[mid - 1] ?? 0) + (sorted[mid] ?? 0)) / 2
+}
+
+// Saves this session's cost and rates it against earlier sessions.
+async function rateCost($: EngineInterface, now: SessionCost): Promise<CostView> {
+  const id = await $.session.id()
+  const stored = await $.store.get(STORE_COST_HISTORY)
+  const history = (Array.isArray(stored) ? stored : []).filter(isCostEntry).filter(([sid]) => sid !== id)
+  const earlier = history.map(([, usd]) => usd).filter(usd => usd >= HISTORY_MIN_USD)
+
+  await $.store.set(STORE_COST_HISTORY, [...history, [id, now.usd]].slice(-HISTORY_MAX))
+
+  const usd = now.usd
+  const isLearned = earlier.length >= LEARN_AFTER
+  const mid = isLearned ? median(earlier) : null
+  const [low, high] = mid === null ? [FIXED_LOW_USD, FIXED_HIGH_USD] : [mid * LOW_OF_MEDIAN, mid * HIGH_OF_MEDIAN]
+
+  return {
+    usd,
+    isPartial: now.hasUnknownPrice === true,
+    rating: usd < low ? 'Low' : usd > high ? 'High' : 'Typical',
+    median: mid,
+    sessions: earlier.length,
+  }
+}
+
+function usdText(usd: number): string {
+  return `$${usd.toFixed(2)}`
+}
+
+async function refreshCost($: EngineInterface, now: SessionCost): Promise<void> {
+  const view = await rateCost($, now)
+  await update($, cost, () => view)
+}
+
+function costBasis(view: CostView): string {
+  return view.median === null
+    ? `Fixed bands until ${LEARN_AFTER} sessions (${view.sessions} so far)`
+    : `vs your median ${usdText(view.median)} (${view.sessions} sessions)`
+}
+
+type Ring = { label: string; limit?: RateLimit }
+
+function colorFor(pct: number): string {
+  return pct >= HIGH_AT ? COLOR_HIGH : pct >= WARN_AT ? COLOR_WARN : COLOR_OK
+}
+
+function ringSvg(pct?: number): string {
+  const r = (RING_PX - RING_STROKE) / 2
+  const c = RING_PX / 2
+  const len = 2 * Math.PI * r
+  const fill = pct === undefined ? 0 : Math.min(100, Math.max(0, pct))
+  const arc =
+    fill > 0
+      ? `<circle cx="${c}" cy="${c}" r="${r}" fill="none" stroke="${colorFor(fill)}" stroke-width="${RING_STROKE}" stroke-linecap="round" stroke-dasharray="${(len * fill) / 100} ${len}" transform="rotate(-90 ${c} ${c})"/>`
+      : ''
+
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${RING_PX}" height="${RING_PX}" viewBox="0 0 ${RING_PX} ${RING_PX}"><circle cx="${c}" cy="${c}" r="${r}" fill="none" stroke="${COLOR_TRACK}" stroke-width="${RING_STROKE}"/>${arc}</svg>`
+}
+
+function clock(d: Date): string {
+  const h = d.getHours()
+  const m = d.getMinutes().toString().padStart(2, '0')
+
+  return `${h % 12 || 12}:${m} ${h < 12 ? 'AM' : 'PM'}`
+}
+
+function when(d: Date, now: number): string {
+  const sameDay = new Date(now).toDateString() === d.toDateString()
+
+  return sameDay ? clock(d) : `${DAYS[d.getDay()]} ${clock(d)}`
+}
+
+function pctText(pct?: number | null): string {
+  return pct === undefined || pct === null ? '–' : `${Math.round(pct)}%`
+}
+
+// claude-opus-5-5 -> Opus 5.5; anything else is shown as is.
+function modelName(id: string): string {
+  const m = /^claude-([a-z]+)-(\d+)-(\d+)(.*)$/.exec(id)
+  if (!m) return id
+  const [, family = '', major, minor, rest] = m
+
+  return `${family.charAt(0).toUpperCase()}${family.slice(1)} ${major}.${minor}${rest}`
+}
+
+function weeklyPace(limit: RateLimit | undefined, now: number): string | undefined {
+  if (!limit?.resetsAt || limit.percentUsed <= 0) return undefined
+  const resetsAt = Date.parse(limit.resetsAt)
+  const elapsed = WEEK_MS - (resetsAt - now)
+  if (!(elapsed > 0)) return undefined
+
+  const rate = limit.percentUsed / elapsed
+  const projected = Math.round(rate * WEEK_MS)
+  const hitAt = now + (100 - limit.percentUsed) / rate
+
+  return hitAt >= resetsAt
+    ? `Pace: ~${projected}% by reset`
+    : `Pace: runs out ~${when(new Date(hitAt), now)}`
+}
+
+function statusText(list: readonly SessionRateLimit[]): string | undefined {
+  const session = list.find(l => l.kind === KIND_SESSION)
+  const weekly = list.find(l => l.kind === KIND_WEEKLY)
+  if (!session && !weekly) return undefined
+
+  return `Session ${pctText(session?.percentUsed)} · Weekly ${pctText(weekly?.percentUsed)}`
+}
+
+function bump(version: string, feats: number, fixes: number): string | null {
+  const m = /^(\d+)\.(\d+)\.(\d+)/.exec(version)
+  if (!m) return null
+  const [major, minor, patch] = [Number(m[1]), Number(m[2]), Number(m[3])]
+  if (feats > 0) return `${major}.${minor + 1}.0`
+  if (fixes > 0) return `${major}.${minor}.${patch + 1}`
+
+  return null
+}
+
+async function gitOut($: EngineInterface, cwd: string, args: string[]): Promise<string | null> {
+  const run = await $.process.run(['git', ...args], { cwd, timeoutMs: GIT_TIMEOUT_MS }).catch(() => null)
+
+  return run && run.exitCode === 0 ? run.stdout.trim() : null
+}
+
+async function readText($: EngineInterface, path: string): Promise<string | null> {
+  return (await $.fs.exists(path)) ? (await $.fs.read(path)).trim() : null
+}
+
+// The base branch's committed copy, so a checked-out feature branch's stale markers don't show.
+async function readCommitted($: EngineInterface, root: string, base: string | null, path: string): Promise<string | null> {
+  return base ? gitOut($, root, ['show', `${base}:${path}`]) : readText($, `${root}/${path}`)
+}
+
+async function readRelease($: EngineInterface, root: string, base: string | null): Promise<Release | null> {
+  const marker = await readCommitted($, root, base, RELEASE_MARKER)
+  if (!marker) return null
+
+  const log = (await gitOut($, root, ['log', '--no-merges', '--format=%s', `${marker}..${base ?? 'HEAD'}`])) ?? ''
+  const subjects = log.split('\n').filter(Boolean)
+  const feats = subjects.filter(s => FEAT_SUBJECT.test(s)).length
+  const fixes = subjects.filter(s => FIX_SUBJECT.test(s)).length
+
+  // Only versionFile is read from the config.
+  const config = await readCommitted($, root, base, RELEASE_CONFIG)
+  let versionFile: string | null = null
+  try {
+    const parsed: unknown = config ? JSON.parse(config) : null
+    if (parsed && typeof parsed === 'object' && 'versionFile' in parsed && typeof parsed.versionFile === 'string') {
+      versionFile = parsed.versionFile
+    }
+  } catch {
+    versionFile = null
+  }
+  const versionText = versionFile ? await readCommitted($, root, base, versionFile) : null
+  const version = versionText
+    ? (VERSION_PATTERNS.map(p => p.exec(versionText)?.[1]).find(Boolean) ?? null)
+    : null
+  const announced = await readCommitted($, root, base, ANNOUNCE_MARKER)
+
+  return {
+    feats,
+    fixes,
+    version,
+    nextVersion: version ? bump(version, feats, fixes) : null,
+    isAnnounced: version && announced !== null ? announced === version : null,
+  }
+}
+
+function escapeRegex(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+// Newest ~/.claude/handoffs/<date>-<repo-folder-kebab>-<purpose>.md.
+async function readHandoff($: EngineInterface, root: string): Promise<Handoff | null> {
+  const home = CLAUDE_HOME.exec($.plugin.root)?.[1]
+  const folder = root.split(/[\\/]/).pop()
+  if (!home || !folder) return null
+
+  const dir = `${home}/${HANDOFFS_DIR}`
+  const kebab = folder.toLowerCase().replace(/[_\s]+/g, '-')
+  const pattern = new RegExp(`^(\\d{4}-\\d{2}-\\d{2})-${escapeRegex(kebab)}-(.+)\\.md$`)
+  const entries = await $.fs.list(dir).catch(() => [])
+  const newest = entries
+    .filter(entry => entry.kind === 'file')
+    .map(entry => ({ entry, match: pattern.exec(entry.name) }))
+    .filter(found => found.match !== null)
+    .sort((a, b) => (b.match?.[1] ?? '').localeCompare(a.match?.[1] ?? '') || b.entry.mtimeMs - a.entry.mtimeMs)[0]
+  if (!newest?.match) return null
+
+  const text = await $.fs.read(`${dir}/${newest.entry.name}`).catch(() => '')
+  const next = NEXT_LINE.exec(text)?.[1]?.replace(/[`*]/g, '').trim() ?? null
+
+  return {
+    date: newest.match[1] ?? '',
+    purpose: newest.match[2] ?? '',
+    next: next && next.length > NEXT_MAX ? `${next.slice(0, NEXT_MAX - 1)}…` : next,
+  }
+}
+
+let lastScan: ScanResult | string | null = null
+
+async function scanNow($: EngineInterface): Promise<void> {
+  void refreshPrices($, Date.now()).catch(() => undefined)
+  try {
+    const result = await runScan($, await $.session.id())
+    if (result) lastScan = result
+  } catch (error) {
+    lastScan = error instanceof Error ? error.message : String(error)
+  }
+  await update($, ledgerRev, n => n + 1)
+  void refreshOthers($)
+}
+
+let isReadingOthers = false
+
+// Git repos from the ledger active lately, newest first; folders gone or no longer repos are skipped.
+// One spare row: the launch repo is dropped at render, as git may not have found it yet.
+async function refreshOthers($: EngineInterface): Promise<void> {
+  if (isReadingOthers) return
+  isReadingOthers = true
+  try {
+    const snap = snapshot()
+    const now = await $.clock.now()
+    const rows: OtherRepo[] = []
+    for (const c of recentRepos(snap.ledger, snap.tops, snap.names, now, OTHER_DAYS, null)) {
+      if (rows.length > OTHER_REPOS) break
+      if (!(await $.fs.exists(c.key).catch(() => false))) continue
+      const [branch, porcelain] = await Promise.all([
+        gitOut($, c.key, ['branch', '--show-current']),
+        gitOut($, c.key, STATUS_ARGS),
+      ])
+      if (porcelain === null) continue
+      rows.push({ key: c.key, name: c.name, branch: branch || null, changes: porcelain.split('\n').filter(Boolean).length })
+    }
+    await update($, others, () => rows)
+  } finally {
+    isReadingOthers = false
+  }
+}
+
+let tally = emptyTally()
+let mainTranscript: string | null = null
+let isReadingSession = false
+
+async function refreshSession($: EngineInterface): Promise<void> {
+  if (isReadingSession) return
+  isReadingSession = true
+  try {
+    mainTranscript ??= await sessionTranscript($, await $.session.id()).catch(() => null)
+    if (!mainTranscript) return
+    await readSession($, tally, mainTranscript)
+    const view = figures(tally)
+    await update($, session, () => view)
+  } finally {
+    isReadingSession = false
+  }
+}
+
+// origin's HEAD branch when it exists locally, else master or main.
+async function baseBranch($: EngineInterface, root: string): Promise<string | null> {
+  const head = await gitOut($, root, ['symbolic-ref', '--short', 'refs/remotes/origin/HEAD'])
+  const names = [head?.replace(ORIGIN_PREFIX, ''), ...BASE_FALLBACKS].filter((n): n is string => Boolean(n))
+  for (const name of names) {
+    if ((await gitOut($, root, ['rev-parse', '--verify', '--quiet', `refs/heads/${name}`])) !== null) return name
+  }
+
+  return null
+}
+
+type BranchView = { compareTo: string; choices: string[]; branches: BranchRow[]; unreleased: number }
+
+// Rows counted against the picked branch; a picked branch since deleted falls back to the base.
+async function readBranches($: EngineInterface, root: string, base: string): Promise<BranchView> {
+  const picked = await read($, compareTo)
+  const exists =
+    picked !== null && (await gitOut($, root, ['rev-parse', '--verify', '--quiet', branchRef(picked)])) !== null
+  if (picked !== null && !exists) await update($, compareTo, () => null)
+  const ref = exists && picked ? picked : base
+
+  // Release state is always against the base and its marker, whatever the comparison.
+  const marker = await readCommitted($, root, base, RELEASE_MARKER)
+  const [refs, merged] = await Promise.all([
+    gitOut($, root, ['for-each-ref', '--sort=-committerdate', `--format=${branchFormat(ref, marker)}`, ...BRANCH_REFS]),
+    marker ? gitOut($, root, ['for-each-ref', '--merged', base, '--format=%(refname:short)', ...BRANCH_REFS]) : null,
+  ])
+  const mergedIntoBase = (merged ?? '').split('\n').filter(Boolean)
+  const since = (await $.clock.now()) - BRANCH_DAYS * 24 * HOUR_MS
+
+  return {
+    compareTo: ref,
+    choices: branchChoices(refs ?? '', base, ref, since),
+    branches: parseBranches(refs ?? '', ref, base, mergedIntoBase, since),
+    unreleased: unreleasedCount(refs ?? '', base, mergedIntoBase, since),
+  }
+}
+
+let isFetching = false
+
+async function fetchOrigin($: EngineInterface): Promise<void> {
+  if (isFetching) return
+  isFetching = true
+  try {
+    const root = await gitOut($, await projectCwd($), ['rev-parse', '--show-toplevel'])
+    if (!root) return
+    const run = await $.process
+      .run(['git', ...FETCH_ARGS], { cwd: root, timeoutMs: FETCH_TIMEOUT_MS, env: NO_PROMPT_ENV })
+      .catch(() => null)
+    if (run?.exitCode === 0) await refreshGit($)
+  } finally {
+    isFetching = false
+  }
+}
+
+async function pickCompare($: EngineInterface, base: string | null, value: string): Promise<void> {
+  await update($, compareTo, () => (value === base ? null : value))
+  await refreshGit($)
+}
+
+function moneyText(m: Money): string {
+  return `~${usdText(m.usd)}${m.isPartial ? '+' : ''}`
+}
+
+async function choosePeriod($: EngineInterface, next: Period): Promise<void> {
+  await update($, reposPeriod, () => next)
+  await update($, reposOffset, () => 0)
+}
+
+async function stepOffset($: EngineInterface, by: number): Promise<void> {
+  await update($, reposOffset, n => Math.min(0, n + by))
+}
+
+function heatAlt(columns: readonly HeatCell[][]): string {
+  const days = columns.flat().filter(c => !c.isFuture)
+  const active = days.filter(c => c.tokens > 0).length
+
+  return `Tokens per day, last ${columns.length} weeks: ${active} of ${days.length} days active`
+}
+
+function scanText(scan: ScanResult | string | null): string {
+  if (scan === null) return 'No scan finished yet.'
+  if (typeof scan === 'string') return `Scan failed: ${scan}`
+  if (!scan.isOwner) return `Another session is scanning; reloaded its data (${scan.ms} ms).`
+
+  return `Scanned ${scan.files} files, ${(scan.bytes / 1e6).toFixed(1)} MB, ${scan.responses} new responses in ${(scan.ms / 1000).toFixed(1)} s.`
+}
+
+let isRefreshing = false
+let isRefreshAgain = false
+let launchCwd: string | null = null
+
+// The session's project folder; null until its transcript exists, so it retries.
+async function projectCwd($: EngineInterface): Promise<string> {
+  launchCwd ??= await sessionLaunchCwd($, await $.session.id()).catch(() => null)
+
+  return launchCwd ?? $.session.cwd()
+}
+
+async function refreshGit($: EngineInterface): Promise<void> {
+  // A pick during a refresh runs one more, so the rows follow it.
+  if (isRefreshing) {
+    isRefreshAgain = true
+    return
+  }
+  isRefreshing = true
+  try {
+    const cwd = await projectCwd($)
+    const root = await gitOut($, cwd, ['rev-parse', '--show-toplevel'])
+    if (!root) {
+      await update($, git, () => null)
+      return
+    }
+    const base = await baseBranch($, root)
+    const [branch, porcelain, ahead, hasChangelog, release, handoff, branches] = await Promise.all([
+      gitOut($, root, ['branch', '--show-current']),
+      gitOut($, root, STATUS_ARGS),
+      gitOut($, root, ['rev-list', '--count', '@{u}..HEAD']),
+      $.fs.exists(`${root}/${CHANGELOG}`),
+      readRelease($, root, base),
+      readHandoff($, root),
+      base ? readBranches($, root, base) : null,
+    ])
+    const paths = (porcelain ?? '')
+      .split('\n')
+      .filter(Boolean)
+      .map(line => line.slice(3))
+    const others = paths.filter(p => p !== CHANGELOG)
+
+    const state: GitState = {
+      key: pathKey(root),
+      name: baseName(root),
+      base,
+      compareTo: branches?.compareTo ?? null,
+      choices: branches?.choices ?? [],
+      branches: branches?.branches ?? [],
+      unreleased: branches?.unreleased ?? 0,
+      branch: branch || null,
+      uncommitted: paths.length,
+      unpushed: ahead === null ? null : Number(ahead),
+      isChangelogStale: hasChangelog && others.length > 0 && others.length === paths.length,
+      release,
+      handoff,
+    }
+    await update($, git, () => state)
+  } finally {
+    isRefreshing = false
+  }
+  if (isRefreshAgain) {
+    isRefreshAgain = false
+    await refreshGit($)
+  }
+}
+
+function releaseLine(r: Release): string {
+  const since = r.version ? ` since v${r.version}` : ''
+  if (r.feats === 0 && r.fixes === 0) return `Release: nothing new${since}`
+  const counts = [r.feats ? `${r.feats} feat` : null, r.fixes ? `${r.fixes} fix` : null].filter(Boolean).join(', ')
+
+  return `Release: ${counts}${since}${r.nextVersion ? ` → next ${r.nextVersion}` : ''}`
+}
+
+type CacheLine = { text: string; color?: string; isDim: boolean }
+
+// The prompt cache lives ttlMs past the last main-thread response; a cold one is written again in full.
+function cacheLine(s: SessionFigures | null, now: number): CacheLine | null {
+  if (!s?.cacheAt) return null
+  const until = s.cacheAt + s.ttlMs
+  const left = until - now
+  const ttl = s.ttlMs >= TTL_1H_MS ? '1h' : '5m'
+  if (left <= 0) return { text: `Cache cold since ${when(new Date(until), now)}`, isDim: true }
+  if (left <= s.ttlMs * CACHE_SOON_SHARE) {
+    return { text: `Cache ${ttl}: ${Math.ceil(left / 60_000)}m left`, color: ALERT_COLOR, isDim: false }
+  }
+
+  return { text: `Cache ${ttl} warm until ${when(new Date(until), now)}`, color: 'success', isDim: false }
+}
+
+// Today: the time; earlier: day and month.
+function dateText(at: number, now: number): string {
+  const d = new Date(at)
+
+  return new Date(now).toDateString() === d.toDateString() ? clock(d) : `${d.getDate()} ${MONTHS[d.getMonth()]}`
+}
+
+const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 'es'}`
+
+// Counts branches, not commits; "ahead" is against the picked branch, "unpushed" against each branch's own origin.
+function branchSummary(rows: readonly BranchRow[], compareTo: string): string {
+  const ahead = rows.filter(b => b.ahead > 0).length
+  const unpushed = rows.filter(b => b.unpushed > 0).length
+
+  return [
+    ahead ? `${plural(ahead, 'branch')} ahead of ${compareTo}` : null,
+    unpushed ? `${unpushed} with unpushed commits` : null,
+  ]
+    .filter(Boolean)
+    .join('  ·  ')
+}
+
+// Alert-coloured in front of a row's figures.
+function unreleasedTag(b: BranchRow): string | null {
+  if (!b.unreleased) return null
+
+  return b.unreleased === UNRELEASED_MERGED ? `${ALERT_DOT} merged, unreleased` : `${ALERT_DOT} unreleased`
+}
+
+function branchFigures(b: BranchRow, isCurrent: boolean, now: number): string {
+  return [
+    isCurrent ? 'current' : null,
+    b.ahead ? `${b.ahead} ahead` : null,
+    b.behind ? `${b.behind} behind` : null,
+    b.unpushed ? `${b.unpushed} unpushed` : null,
+    b.isRemoteOnly ? 'remote only' : null,
+    dateText(b.at, now),
+  ]
+    .filter(Boolean)
+    .join('  ·  ')
+}
+
+export const register: Register = on => {
+  on('session.start', async ($, e, next) => {
+    await $.command.register({
+      name: COMMAND,
+      description: 'Open the usage pane',
+    })
+    await $.command.register({
+      name: COMMAND_SCAN,
+      description: 'Scan transcripts now and report what was read',
+    })
+    const usage = await $.session.usage()
+    await update($, limits, () => usage.rateLimits)
+    await update($, contextPercent, () => usage.context.percent ?? null)
+    $.ui.status(statusText(usage.rateLimits))
+    if (usage.cost) await refreshCost($, usage.cost)
+    // /clear starts a new session id, so its transcript is found again.
+    tally = emptyTally()
+    mainTranscript = null
+    void refreshSession($)
+    $.clock.every(TICK_MS, () => {
+      void update($, tick, () => Math.floor(Date.now() / TICK_MS))
+      void refreshSession($)
+    })
+    void refreshGit($)
+    $.clock.every(GIT_REFRESH_MS, () => void refreshGit($))
+    void fetchOrigin($)
+    $.clock.every(FETCH_EVERY_MS, () => void fetchOrigin($))
+    void scanNow($)
+    $.clock.every(SCAN_EVERY_MS, () => void scanNow($))
+    void $.ui.open({ id: PANE, title: TITLE })
+
+    return next(e)
+  })
+
+  on('session.measure', async ($, e, next) => {
+    if (e.changed.includes('rateLimits')) {
+      await update($, limits, () => e.rateLimits)
+      $.ui.status(statusText(e.rateLimits))
+    }
+    if (e.changed.includes('context')) await update($, contextPercent, () => e.context.percent ?? null)
+    if (e.changed.includes('cost') && e.cost) await refreshCost($, e.cost)
+    void refreshGit($)
+    void refreshSession($)
+
+    return next(e)
+  })
+
+  on('command.run', { command: COMMAND }, async $ => {
+    const { isPlaced } = await $.ui.open({ id: PANE, title: TITLE })
+
+    return { text: isPlaced ? 'Usage pane opened.' : 'Usage pane opened, but no surface draws it here.' }
+  }).catch(() => ({ text: 'Usage pane failed to open; see claude --debug.' }))
+
+  on('command.run', { command: COMMAND_SCAN }, async $ => {
+    await scanNow($)
+
+    return { text: scanText(lastScan) }
+  }).catch(() => ({ text: 'Scan failed; see claude --debug.' }))
+
+  on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
+    const now = await $.clock.now()
+    const list = await read($, limits)
+    const ctx = await read($, contextPercent)
+    const repo = await read($, git)
+    const spend = await read($, cost)
+    const model = modelName(await $.session.model())
+    await read($, ledgerRev)
+    const chosen = await read($, reposPeriod)
+    const back = await read($, reposOffset)
+    const snap = snapshot()
+    const expanded = await read($, reposExpanded)
+    await read($, tick)
+    const sess = await read($, session)
+    const otherList = (await read($, others)).filter(o => o.key !== repo?.key).slice(0, OTHER_REPOS)
+    const branchesOpen = await read($, branchesExpanded)
+    const summary = repo?.base ? branchSummary(repo.branches, repo.compareTo ?? repo.base) : ''
+    const cache = cacheLine(sess, now)
+    const today = repo ? repoToday(snap.ledger, repo.key, prices(), now) : null
+    const repos = reposView(snap.ledger, snap.names, snap.tops, prices(), chosen, back, now, expanded ? Infinity : REPO_ROWS)
+    const heatWeeks =
+      e.surface === 'terminal'
+        ? Math.max(0, Math.min(HEAT_WEEKS, Math.floor((e.props.bodyColumns - HEAT_MARGIN) / HEAT_CELL)))
+        : HEAT_WEEKS
+    const heat = heatmap(snap.ledger, now, heatWeeks)
+
+    const fable = list.find(l => FABLE_PATTERN.test(l.kind))
+    const rings: Ring[] = [
+      { label: 'Session', limit: list.find(l => l.kind === KIND_SESSION) },
+      { label: 'Weekly', limit: list.find(l => l.kind === KIND_WEEKLY) },
+      ...(fable ? [{ label: 'Fable', limit: fable }] : []),
+    ]
+    const pace = weeklyPace(rings[1]?.limit, now)
+    const isContextHigh = ctx !== null && ctx >= CONTEXT_WARN_AT
+    const workParts = repo
+      ? [
+          repo.branch ? `branch ${repo.branch}` : null,
+          repo.uncommitted ? `${repo.uncommitted} uncommitted` : CLEAN,
+          repo.unpushed ? `${repo.unpushed} unpushed` : null,
+        ].filter(Boolean)
+      : []
+
+    const resetLine = (limit?: RateLimit) =>
+      limit?.resetsAt ? `Resets ${when(new Date(limit.resetsAt), now)}` : limit ? 'No reset time' : 'No reading yet'
+
+    const { Box, Text, Button, Select } = $.ui.resolve(e)
+
+    const terminalRings = () => {
+      if (e.surface !== 'terminal') return null
+      const { Progress } = $.ui.resolve(e)
+
+      return (
+        <Box flexDirection="column" alignItems="center" gap={1}>
+          {rings.map(ring => (
+            <Box flexDirection="column" alignItems="center">
+              <Text bold>
+                {ring.label} {pctText(ring.limit?.percentUsed)}
+              </Text>
+              <Progress label={ring.label} value={ring.limit?.percentUsed ?? 0} max={100} />
+              <Text dimColor>{resetLine(ring.limit)}</Text>
+            </Box>
+          ))}
+        </Box>
+      )
+    }
+
+    const svgRings = () => {
+      if (e.surface === 'terminal') return null
+      const { Svg } = $.ui.resolve(e)
+
+      return (
+        <Box flexDirection="row" justifyContent="center" gap={6} flexWrap="wrap">
+          {rings.map(ring => (
+            <Box flexDirection="column" alignItems="center" gap={1}>
+              <Svg
+                source={ringSvg(ring.limit?.percentUsed)}
+                alt={`${ring.label} ${pctText(ring.limit?.percentUsed)} used`}
+                width={RING_PX}
+                height={RING_PX}
+              />
+              <Box flexDirection="column" alignItems="center">
+                <Text bold>
+                  {ring.label} {pctText(ring.limit?.percentUsed)}
+                </Text>
+                <Text dimColor>{resetLine(ring.limit)}</Text>
+              </Box>
+            </Box>
+          ))}
+        </Box>
+      )
+    }
+
+    const rowGap = e.surface === 'terminal' ? 0 : ROW_GAP
+
+    // Top rows are bold; a workspace's repos and own share sit indented and dim under it.
+    // nowrap: a graphical surface otherwise wraps the figures under a long name.
+    const figureRow = (key: string, name: string, text: string, isChild: boolean) => (
+      <Box
+        key={key}
+        flexDirection="row"
+        flexWrap="nowrap"
+        justifyContent="space-between"
+        columnGap={2}
+        paddingLeft={isChild ? 2 : 0}
+      >
+        <Box flexGrow={1} flexShrink={1} minWidth={0}>
+          <Text wrap="truncate-end" maxLines={1} bold={!isChild} dimColor={isChild}>
+            {name}
+          </Text>
+        </Box>
+        <Box flexShrink={0} flexDirection="row" flexWrap="nowrap" columnGap={2}>
+          <Text tabular dimColor={isChild}>
+            {text}
+          </Text>
+        </Box>
+      </Box>
+    )
+    // Two lines: the whole name, then the tag and figures indented. Long origin names cut to the same text on one line.
+    const branchRow = (b: BranchRow, isCurrent: boolean) => {
+      const tag = unreleasedTag(b)
+
+      return (
+        <Box key={`branch-${b.name}`} flexDirection="column">
+          <Text bold>{b.name}</Text>
+          <Box flexDirection="row" flexWrap="wrap" columnGap={2} paddingLeft={2}>
+            {tag && <Text color={ALERT_COLOR}>{tag}</Text>}
+            <Text tabular dimColor>
+              {branchFigures(b, isCurrent, now)}
+            </Text>
+          </Box>
+        </Box>
+      )
+    }
+    const repoLine = (r: RepoRow, key: string, isChild: boolean) =>
+      figureRow(key, r.name, `${tokensText(r.tokens)}  ·  ${durationText(r.ms)}  ·  ${moneyText(r)}`, isChild)
+
+    const terminalHeat = () => {
+      if (e.surface !== 'terminal' || heat.length === 0) return null
+
+      return (
+        <Box flexDirection="column" alignItems="center">
+          {[0, 1, 2, 3, 4, 5, 6].map(y => (
+            <Text key={`heat-${y}`}>
+              {heat.map(col => {
+                const c = col[y]
+                if (!c || c.isFuture) return '  '
+
+                return c.level === 0 ? (
+                  <Text dimColor>{HEAT_GLYPHS[0]}</Text>
+                ) : (
+                  <Text color={HEAT_TERMINAL_COLOR}>{HEAT_GLYPHS[c.level]}</Text>
+                )
+              })}
+            </Text>
+          ))}
+        </Box>
+      )
+    }
+
+    const svgHeat = () => {
+      if (e.surface === 'terminal') return null
+      const { Svg } = $.ui.resolve(e)
+
+      return <Svg source={heatmapSvg(heat)} alt={heatAlt(heat)} />
+    }
+
+    return (
+      <Box flexDirection="column" gap={1}>
+        <Box flexDirection="column" alignItems="center" gap={1} borderStyle="round" borderColor={SECTION_BORDER} paddingX={2} paddingY={1}>
+          <Text bold dimColor>
+            {SECTION_USAGE}
+          </Text>
+          {terminalRings() ?? svgRings()}
+          {pace && <Text>{pace}</Text>}
+        </Box>
+
+        <Box
+          flexDirection="column"
+          alignItems="center"
+          gap={rowGap}
+          borderStyle="round"
+          borderColor={SECTION_BORDER}
+          paddingX={2}
+          paddingY={1}
+        >
+          <Text bold dimColor>
+            {SECTION_SESSION}
+          </Text>
+          <Box flexDirection="column" alignItems="center">
+            <Text>
+              {model}  ·  Context {pctText(ctx)}
+            </Text>
+            {sess && (
+              <Text>
+                {tokensText(sess.tokens)} tokens  ·  {durationText(sess.ms)} active
+              </Text>
+            )}
+            {cache && (
+              <Text color={cache.color} dimColor={cache.isDim}>
+                {cache.text}
+              </Text>
+            )}
+          </Box>
+          {spend && (
+            <Box flexDirection="column" alignItems="center">
+              <Text>
+                Cost ~{usdText(spend.usd)}
+                {spend.isPartial ? '+' : ''}  ·  <Text color={RATING_COLOR[spend.rating]} bold>{spend.rating}</Text>
+              </Text>
+              <Text dimColor>API-price estimate  ·  {costBasis(spend)}</Text>
+            </Box>
+          )}
+          {isContextHigh && (
+            <Box flexDirection="row" gap={1} alignItems="center">
+              <Text color="error" bold>
+                Context {pctText(ctx)}: compact soon
+              </Text>
+              <Button key="compact" label="Compact" variant="primary" onPress={() => void $.session.compact()} />
+            </Box>
+          )}
+        </Box>
+
+        {repo && (
+          <Box flexDirection="column" gap={1} borderStyle="round" borderColor={SECTION_BORDER} paddingX={2} paddingY={1}>
+            <Box flexDirection="column" alignItems="center" gap={rowGap}>
+              <Text bold dimColor>
+                {SECTION_REPO}
+              </Text>
+              {repo && (
+                <Box flexDirection="column" alignItems="center">
+                  <Text bold>{repo.name}</Text>
+                  <Text>{workParts.join('  ·  ')}</Text>
+                </Box>
+              )}
+              <Box flexDirection="column" alignItems="center">
+                {today && (
+                  <Text>
+                    Today {tokensText(today.tokens)} tokens  ·  {durationText(today.ms)}  ·  {moneyText(today)}
+                  </Text>
+                )}
+                {repo?.isChangelogStale && <Text color={ALERT_COLOR}>{CHANGELOG} not updated</Text>}
+                {repo?.release && (
+                  // One row: the release state (alert colour while feat/fix commits wait), then whether it was announced.
+                  <Box flexDirection="row" flexWrap="wrap" justifyContent="center" columnGap={2}>
+                    <Text
+                      color={repo.release.feats + repo.release.fixes > 0 ? ALERT_COLOR : undefined}
+                      dimColor={repo.release.feats + repo.release.fixes === 0}
+                    >
+                      {releaseLine(repo.release)}
+                    </Text>
+                    {repo.release.version && repo.release.isAnnounced !== null && (
+                      <Text color={repo.release.isAnnounced ? 'success' : ALERT_COLOR}>
+                        {repo.release.isAnnounced ? 'announced' : 'not announced yet'}
+                      </Text>
+                    )}
+                  </Box>
+                )}
+                {repo?.handoff && (
+                  <Text dimColor>
+                    Handoff {repo.handoff.date} · {repo.handoff.purpose}
+                  </Text>
+                )}
+                {repo?.handoff?.next && <Text>Next: {repo.handoff.next}</Text>}
+              </Box>
+            </Box>
+            {repo?.base && (repo.branches.length > 0 || repo.choices.length > 1) && (
+              // A desktop's native Button hugs its label, so the full-width header is text with the toggle at its end.
+              <Box
+                flexDirection="column"
+                gap={1}
+                borderStyle="round"
+                borderDimColor // nested in REPO: the default border, fainter than SECTION_BORDER
+                paddingX={2}
+                paddingY={e.surface === 'terminal' ? 0 : 1}
+              >
+                <Box flexDirection="column" gap={e.surface === 'terminal' ? 0 : BRANCH_HEADER_GAP}>
+                  <Box flexDirection="row" flexWrap="nowrap" alignItems="center" columnGap={2}>
+                    <Box flexShrink={0}>
+                      <Text bold dimColor>
+                        {SECTION_BRANCHES} vs
+                      </Text>
+                    </Box>
+                    {/* Picks what the rows are counted against; nothing is checked out. Grows into the free width. */}
+                    <Box flexDirection="column" alignItems="stretch" flexGrow={1} flexShrink={1} minWidth={0}>
+                      <Select
+                        key={KEY_COMPARE}
+                        options={repo.choices.map(value => ({ value }))}
+                        value={repo.compareTo ?? repo.base}
+                        onSelect={value => void pickCompare($, repo.base, value)}
+                      />
+                    </Box>
+                    <Box flexShrink={0}>
+                      <Button
+                        key={KEY_BRANCHES}
+                        label={branchesOpen ? HIDE : SHOW}
+                        plain
+                        dimColor
+                        onPress={() => void update($, branchesExpanded, v => !v)}
+                      />
+                    </Box>
+                  </Box>
+                  {(repo.unreleased > 0 || summary) && (
+                    // Shown with the box closed too, whatever the comparison.
+                    <Box flexDirection="row" flexWrap="wrap" columnGap={2}>
+                      {repo.unreleased > 0 && (
+                        <Text color={ALERT_COLOR} bold>
+                          {ALERT_DOT} {repo.unreleased} unreleased
+                        </Text>
+                      )}
+                      {summary && <Text dimColor>{summary}</Text>}
+                    </Box>
+                  )}
+                </Box>
+                {branchesOpen && (
+                  <Box flexDirection="column" gap={e.surface === 'terminal' ? 0 : 1}>
+                    {/* Half a cell between rows off-terminal; a full one looked too airy. */}
+                    <Box flexDirection="column" gap={rowGap}>
+                      {repo.branches.slice(0, BRANCH_ROWS).map(b => branchRow(b, b.name === repo.branch))}
+                    </Box>
+                    <Box flexDirection="column" alignItems="center">
+                      <Text dimColor>
+                        {repo.branches.length > BRANCH_ROWS ? `+${repo.branches.length - BRANCH_ROWS} more · ` : ''}
+                        Commits in the last {BRANCH_DAYS} days
+                      </Text>
+                    </Box>
+                  </Box>
+                )}
+              </Box>
+            )}
+          </Box>
+        )}
+
+        {otherList.length > 0 && (
+          <Box flexDirection="column" gap={rowGap} borderStyle="round" borderColor={SECTION_BORDER} paddingX={2} paddingY={1}>
+            <Box flexDirection="column" alignItems="center">
+              <Text bold dimColor>
+                {SECTION_OTHER}
+              </Text>
+            </Box>
+            {/* Two lines like the branch rows: the name, then branch and changes; a long branch is never cut. */}
+            {otherList.map(o => (
+              <Box key={`other-${o.key}`} flexDirection="column">
+                <Text bold>{o.name}</Text>
+                <Box flexDirection="row" flexWrap="wrap" columnGap={2} paddingLeft={2}>
+                  <Text dimColor>{o.branch ?? DETACHED}</Text>
+                  {o.changes ? (
+                    <Text tabular color={ALERT_COLOR}>
+                      {o.changes} change{o.changes === 1 ? '' : 's'}
+                    </Text>
+                  ) : (
+                    <Text dimColor>{CLEAN}</Text>
+                  )}
+                </Box>
+              </Box>
+            ))}
+          </Box>
+        )}
+
+        <Box flexDirection="column" gap={1} borderStyle="round" borderColor={SECTION_BORDER} paddingX={2} paddingY={1}>
+          <Box flexDirection="column" alignItems="center">
+            <Text bold dimColor>
+              {SECTION_ACTIVITY}
+            </Text>
+          </Box>
+          <Box flexDirection="row" justifyContent="center" flexWrap="wrap" gap={1}>
+            {PERIODS.map(p => (
+              <Button
+                key={`repos-${p}`}
+                label={PERIOD_LABEL[p]}
+                hotkey={PERIOD_HOTKEY[p]}
+                variant={p === chosen ? 'primary' : 'secondary'}
+                dimColor={p !== chosen}
+                onPress={() => void choosePeriod($, p)}
+              />
+            ))}
+          </Box>
+          <Box flexDirection="row" justifyContent="center" alignItems="center" gap={1}>
+            {chosen !== 'all' && (
+              <Button key={KEY_PREV} label="‹" hotkey={HOTKEY_PREV} onPress={() => void stepOffset($, -1)} />
+            )}
+            <Text bold>{repos.label}</Text>
+            {chosen !== 'all' && back < 0 && (
+              <Button key={KEY_NEXT} label="›" hotkey={HOTKEY_NEXT} onPress={() => void stepOffset($, 1)} />
+            )}
+          </Box>
+          <Box flexDirection="column" alignItems="center">
+            <Text>
+              {tokensText(repos.tokens)} tokens  ·  {durationText(repos.ms)}  ·  {moneyText(repos)}
+            </Text>
+            {repos.models.map(m => (
+              <Text key={`model-${m.model}`} dimColor>
+                {modelName(m.model)}  ·  {tokensText(m.tokens)}  ·  {moneyText(m)}
+              </Text>
+            ))}
+          </Box>
+          {repos.repos.length === 0 ? (
+            <Box flexDirection="column" alignItems="center">
+              <Text dimColor>{snap.savedAt < 0 ? 'Waiting for the first scan' : 'No activity'}</Text>
+            </Box>
+          ) : (
+            <Box flexDirection="column" gap={e.surface === 'terminal' ? 0 : REPO_GROUP_GAP}>
+              {/* A workspace and its repos stay one group. */}
+              {repos.repos.map(r => (
+                <Box key={`group-${r.repo}`} flexDirection="column">
+                  {repoLine(r, `repo-${r.repo}`, false)}
+                  {(r.children ?? []).map((c, i) => repoLine(c, `repo-${r.repo}-${i}`, true))}
+                </Box>
+              ))}
+              {(repos.more > 0 || expanded) && (
+                <Box flexDirection="row">
+                  <Button
+                    key={KEY_MORE}
+                    label={expanded ? 'Show less' : `+${repos.more} more`}
+                    plain
+                    dimColor
+                    onPress={() => void update($, reposExpanded, v => !v)}
+                  />
+                </Box>
+              )}
+            </Box>
+          )}
+          {terminalHeat() ?? svgHeat()}
+          <Box flexDirection="column" alignItems="center">
+            <Text dimColor>Tokens per day, last {heat.length} weeks · API-price estimate</Text>
+          </Box>
+        </Box>
+      </Box>
+    )
+  })
+}

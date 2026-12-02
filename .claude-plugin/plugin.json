@@ -1,0 +1,15 @@
+{
+  "name": "usage-pane",
+  "version": "1.0.0",
+  "description": "Pane with plan usage rings, status line figures, git and release state, handoff and session cost",
+  "author": {
+    "name": "Khalid A. Fazal"
+  },
+  "license": "MIT",
+  "network": {
+    "hosts": [
+      "raw.githubusercontent.com"
+    ]
+  },
+  "types": "./types/index.d.ts"
+}

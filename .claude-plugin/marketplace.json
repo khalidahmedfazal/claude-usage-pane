@@ -1,0 +1,13 @@
+{
+  "name": "claude-usage-pane",
+  "description": "Usage pane mod for Claude Code",
+  "owner": {
+    "name": "Khalid A. Fazal"
+  },
+  "plugins": [
+    {
+      "name": "usage-pane",
+      "source": "./"
+    }
+  ]
+}
