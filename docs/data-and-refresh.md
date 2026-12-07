@@ -1,16 +1,17 @@
 # Data and refresh
 
-Last verified: 2026-12-02
+Last verified: 2026-12-07
 
 ## Files written
 
 | Path | Holds |
 |---|---|
 | `~/.claude/usage-pane/ledger-YYYY-MM.json` | Per-day, per-repo tokens and time spans |
-| `~/.claude/usage-pane/scan.json` | Scan state: offsets, recent responses, git repo list, names |
+| `~/.claude/usage-pane/scan.json` | Scan state: offsets, recent responses, git repo list, names, repo remotes, newest Codex limits |
 | `~/.claude/usage-pane/scan.lock` | Which session is scanning, with a heartbeat |
 
 - The mod also keeps session cost history and fetched prices in `$.store`, which survives sessions.
+- Read only: Claude transcripts (`~/.claude/projects`) and Codex rollouts (`~/.codex/sessions`; archived `.zst` sessions are skipped).
 - Transcripts are only read. No transcript text is stored; the ledger has counts, models, repo paths and times.
 
 ## Files read from the repo you work in
@@ -27,7 +28,7 @@ Last verified: 2026-12-02
 
 | What | Every |
 |---|---|
-| Transcript scan | 2 min |
+| Transcript and Codex rollout scan, Codex limits | 2 min |
 | Git state (branch, changes, other repos) | 1 min |
 | `git fetch` of the launch repo | 15 min |
 | Clock-driven redraw | 1 min |

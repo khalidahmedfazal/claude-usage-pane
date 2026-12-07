@@ -16,7 +16,9 @@ import {
   repoDay,
   utf8Bytes,
 } from './ledger.js'
-import type { Ledger, Response, Tokens } from './ledger.js'
+import type { Ledger, LineEvent, Response, Tokens } from './ledger.js'
+import { parseCodexLine, remoteKey } from './codex.js'
+import type { CodexEvent, CodexLimits } from './codex.js'
 
 // A bump rescans every transcript; data from deleted transcripts is lost then.
 export const SCAN_VERSION = 3
@@ -36,10 +38,28 @@ const LEDGER_PREFIX = 'ledger-'
 const UNKNOWN_REPO = '(unknown)'
 const LAUNCH_READ_BYTES = 256 * 1024
 const CLAUDE_HOME = /^(.*[\\/]\.claude)[\\/]/
+const CODEX_DIR = '.codex'
+const CODEX_SESSIONS = 'sessions'
+const CODEX_PREFIX = 'codex:'
+// Before Codex names a model; priced as unknown.
+const CODEX_UNKNOWN_MODEL = 'codex'
+const GIT_DIR = '.git'
+const ORIGIN = 'origin'
 
 // Per transcript: bytes consumed, size seen, last cwd, launch cwd, whether a too-long line is being skipped,
 // and the workspace repo its tool calls last named.
-type FileState = { o: number; s: number; c: string | null; l?: string; skip?: boolean; r?: string }
+// Codex files also keep the model (m), the last running token total (t) and the session's repo remote (u).
+type FileState = {
+  o: number
+  s: number
+  c: string | null
+  l?: string
+  skip?: boolean
+  r?: string
+  m?: string
+  t?: number
+  u?: string
+}
 // A response counted in the last few days: enough to replace it when a later line of it lands.
 type Recent = [file: string, day: string, repo: string, model: string, tokens: Tokens]
 
@@ -51,16 +71,25 @@ export type ScanState = {
   roots: Record<string, string>
   tops: string[]
   names: Record<string, string>
+  // Git top -> its origin remote as remoteKey, '' when it has none.
+  remotes?: Record<string, string>
+  // Newest Codex plan limits seen in any rollout.
+  codex?: CodexLimits | null
 }
 
 export type ScanResult = { isOwner: boolean; files: number; bytes: number; responses: number; ms: number }
 
 function emptyScan(): ScanState {
-  return { version: SCAN_VERSION, files: {}, recent: {}, old: {}, roots: {}, tops: [], names: {} }
+  return { version: SCAN_VERSION, files: {}, recent: {}, old: {}, roots: {}, tops: [], names: {}, remotes: {}, codex: null }
 }
 
 export function claudeHome($: EngineInterface): string | null {
   return CLAUDE_HOME.exec($.plugin.root)?.[1]?.replace(/\\/g, '/') ?? null
+}
+
+// ~/.codex beside ~/.claude.
+function codexHome(home: string): string {
+  return `${home.replace(/[\\/][^\\/]+$/, '')}/${CODEX_DIR}`
 }
 
 // A session's main transcript, projects/<slug>/<id>.jsonl, or null until it exists.
@@ -96,7 +125,13 @@ async function readJson<T>($: EngineInterface, path: string): Promise<T | null> 
 
 // What every session reads: the ledger and repo names, reloaded when the owner saves.
 // tops: keys of git repos; any other key is a plain folder.
-export type Snapshot = { ledger: Ledger; names: Record<string, string>; tops: string[]; savedAt: number }
+export type Snapshot = {
+  ledger: Ledger
+  names: Record<string, string>
+  tops: string[]
+  codex: CodexLimits | null
+  savedAt: number
+}
 
 let scan: ScanState | null = null
 let ledger: Ledger = emptyLedger()
@@ -104,7 +139,7 @@ let loadedAt = -1
 const dirtyMonths = new Set<string>()
 
 export function snapshot(): Snapshot {
-  return { ledger, names: scan?.names ?? {}, tops: scan?.tops ?? [], savedAt: loadedAt }
+  return { ledger, names: scan?.names ?? {}, tops: scan?.tops ?? [], codex: scan?.codex ?? null, savedAt: loadedAt }
 }
 
 async function loadAll($: EngineInterface, dir: string): Promise<void> {
@@ -166,7 +201,7 @@ async function dropLock($: EngineInterface, dir: string): Promise<void> {
   await $.fs.write(`${dir}/${LOCK_FILE}`, JSON.stringify({ owner: '', beat: 0 }))
 }
 
-type Transcript = { key: string; path: string; size: number }
+type Transcript = { key: string; path: string; size: number; isCodex?: boolean }
 
 // Main transcripts plus <session>/subagents/*.jsonl, keyed relative to projects/.
 async function listTranscripts($: EngineInterface, root: string): Promise<Transcript[]> {
@@ -192,10 +227,51 @@ async function listTranscripts($: EngineInterface, root: string): Promise<Transc
   return out
 }
 
-async function gitTop($: EngineInterface, cwd: string): Promise<string | null> {
-  const run = await $.process.run(['git', 'rev-parse', '--show-toplevel'], { cwd, timeoutMs: 5_000 }).catch(() => null)
+// rollout-*.jsonl under sessions/YYYY/MM/DD, keyed codex:YYYY/MM/DD/<name>.
+async function listCodexRollouts($: EngineInterface, root: string): Promise<Transcript[]> {
+  const out: Transcript[] = []
+  const dirs = async (path: string) => (await $.fs.list(path).catch(() => [])).filter(e => e.kind === 'dir')
+  for (const y of await dirs(root)) {
+    for (const m of await dirs(`${root}/${y.name}`)) {
+      for (const d of await dirs(`${root}/${y.name}/${m.name}`)) {
+        const rel = `${y.name}/${m.name}/${d.name}`
+        for (const f of await $.fs.list(`${root}/${rel}`).catch(() => [])) {
+          if (f.kind !== 'file' || !f.name.endsWith(JSONL)) continue
+          out.push({ key: `${CODEX_PREFIX}${rel}/${f.name}`, path: `${root}/${rel}/${f.name}`, size: f.size, isCodex: true })
+        }
+      }
+    }
+  }
 
-  return run && run.exitCode === 0 ? run.stdout.trim() || null : null
+  return out
+}
+
+// A worktree's top is its main repo's: the folder holding the shared .git.
+async function gitTop($: EngineInterface, cwd: string): Promise<string | null> {
+  const run = await $.process
+    .run(['git', 'rev-parse', '--path-format=absolute', '--show-toplevel', '--git-common-dir'], { cwd, timeoutMs: 5_000 })
+    .catch(() => null)
+  if (!run || run.exitCode !== 0) return null
+  const [top, common] = run.stdout.trim().split(/\r?\n/)
+  if (!top) return null
+  const main = common?.replace(/\\/g, '/').replace(/\/+$/, '')
+
+  return main && baseName(main) === GIT_DIR ? main.slice(0, -GIT_DIR.length - 1) : top
+}
+
+// The known repo whose origin matches a remote URL; remotes are looked up once per repo.
+async function repoByRemote($: EngineInterface, state: ScanState, url: string): Promise<string> {
+  const want = remoteKey(url)
+  const remotes = (state.remotes ??= {})
+  for (const top of state.tops) {
+    if (remotes[top] === undefined) {
+      const run = await $.process.run(['git', 'remote', 'get-url', ORIGIN], { cwd: top, timeoutMs: 5_000 }).catch(() => null)
+      remotes[top] = run && run.exitCode === 0 && run.stdout.trim() ? remoteKey(run.stdout) : ''
+    }
+    if (remotes[top] === want) return top
+  }
+
+  return ''
 }
 
 function isUnder(key: string, folder: string): boolean {
@@ -250,6 +326,19 @@ async function repoOf(
   return file.r && isUnder(file.r, repo) && file.r !== repo ? file.r : repo
 }
 
+// Codex lines go by their folder alone; a folder git no longer knows (a removed worktree) goes to the repo its remote names.
+async function codexRepoOf($: EngineInterface, state: ScanState, file: FileState): Promise<string> {
+  if (!file.c) return UNKNOWN_REPO
+  const git = await gitRepo($, state, file.c)
+  if (git) return git
+  const byRemote = file.u ? await repoByRemote($, state, file.u) : ''
+  if (byRemote) return byRemote
+  const repo = pathKey(file.c)
+  state.names[repo] ??= baseName(file.c)
+
+  return repo
+}
+
 function monthOf(day: string): string {
   return day.slice(0, 7)
 }
@@ -282,6 +371,49 @@ function prune(state: ScanState, now: number): void {
     }
   }
   for (const [id, day] of Object.entries(state.old)) if (day < seenFrom) delete state.old[id]
+}
+
+function addActivity(day: string, repo: string, ts: number): void {
+  const entry = repoDay(ledger, day, repo)
+  entry.spans = addSpan(entry.spans, ts)
+  dirtyMonths.add(monthOf(day))
+}
+
+// One Claude transcript line; true when it added a response.
+async function claudeLine($: EngineInterface, state: ScanState, t: Transcript, fs: FileState, ev: LineEvent): Promise<boolean> {
+  if (ev.cwd) {
+    fs.c = ev.cwd
+    fs.l ??= ev.cwd
+  }
+  const repo = await repoOf($, state, fs, ev.cwd ?? fs.c, ev.inputs)
+  const day = dayKey(ev.ts)
+  addActivity(day, repo, ev.ts)
+
+  return ev.response ? count(state, t.key, day, repo, ev.response) : false
+}
+
+// One Codex rollout line; true when it added a response. A repeated running total is the same reading again.
+async function codexLine($: EngineInterface, state: ScanState, t: Transcript, fs: FileState, ev: CodexEvent): Promise<boolean> {
+  if (ev.kind === 'meta') {
+    if (ev.cwd) fs.c = ev.cwd
+    if (ev.repoUrl) fs.u = ev.repoUrl
+    return false
+  }
+  if (ev.kind === 'turn') {
+    if (ev.cwd) fs.c = ev.cwd
+    if (ev.model) fs.m = ev.model
+    return false
+  }
+  if (ev.limits && (!state.codex || ev.limits.at >= state.codex.at)) state.codex = ev.limits
+  if (!ev.tokens || (ev.total !== null && ev.total === fs.t)) return false
+  if (ev.total !== null) fs.t = ev.total
+
+  const repo = await codexRepoOf($, state, fs)
+  const day = dayKey(ev.ts)
+  addActivity(day, repo, ev.ts)
+  const id = `${t.key}#${ev.total ?? ev.ts}`
+
+  return count(state, t.key, day, repo, { id, model: fs.m ?? CODEX_UNKNOWN_MODEL, tokens: ev.tokens })
 }
 
 // Consumes whole lines from one transcript; returns bytes read and new responses.
@@ -319,18 +451,13 @@ async function scanFile(
       fs.skip = false
     }
     for (const line of lines) {
-      const ev = parseLine(line)
-      if (!ev) continue
-      if (ev.cwd) {
-        fs.c = ev.cwd
-        fs.l ??= ev.cwd
+      if (t.isCodex) {
+        const ev = parseCodexLine(line)
+        if (ev && (await codexLine($, state, t, fs, ev))) responses++
+      } else {
+        const ev = parseLine(line)
+        if (ev && (await claudeLine($, state, t, fs, ev))) responses++
       }
-      const repo = await repoOf($, state, fs, ev.cwd ?? fs.c, ev.inputs)
-      const day = dayKey(ev.ts)
-      const entry = repoDay(ledger, day, repo)
-      entry.spans = addSpan(entry.spans, ev.ts)
-      dirtyMonths.add(monthOf(day))
-      if (ev.response && count(state, t.key, day, repo, ev.response)) responses++
     }
     const advance = utf8Bytes(whole)
     fs.o += advance
@@ -360,7 +487,10 @@ export async function runScan($: EngineInterface, owner: string): Promise<ScanRe
     await refreshSnapshot($)
     const state = scan ?? (scan = emptyScan())
 
-    const transcripts = await listTranscripts($, `${home}/${PROJECTS_DIR}`)
+    const transcripts = [
+      ...(await listTranscripts($, `${home}/${PROJECTS_DIR}`)),
+      ...(await listCodexRollouts($, `${codexHome(home)}/${CODEX_SESSIONS}`)),
+    ]
     let files = 0
     let bytes = 0
     let responses = 0

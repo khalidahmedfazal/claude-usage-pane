@@ -22,7 +22,7 @@ test('costOf prices each token type apart', () => {
   expect(unpriced).toEqual(['other'])
 })
 
-test('parseLiteLlm keeps anthropic claude entries, per million tokens', () => {
+test('parseLiteLlm keeps anthropic claude and openai gpt entries, per million tokens', () => {
   const text = JSON.stringify({
     [OPUS_55]: {
       litellm_provider: 'anthropic',
@@ -33,9 +33,11 @@ test('parseLiteLlm keeps anthropic claude entries, per million tokens', () => {
       cache_creation_input_token_cost_above_1hr: 8e-6,
     },
     'claude-opus-5-5-v1:0': { litellm_provider: 'bedrock', input_cost_per_token: 1, output_cost_per_token: 1 },
-    'gpt-5': { litellm_provider: 'openai', input_cost_per_token: 1, output_cost_per_token: 1 },
+    'gpt-6-sol': { litellm_provider: 'openai', input_cost_per_token: 2e-6, output_cost_per_token: 1e-5, cache_read_input_token_cost: 2e-7 },
+    'azure/gpt-6-sol': { litellm_provider: 'azure', input_cost_per_token: 1, output_cost_per_token: 1 },
+    'o9': { litellm_provider: 'openai', input_cost_per_token: 1, output_cost_per_token: 1 },
   })
-  expect(parseLiteLlm(text)).toEqual({ [OPUS_55]: [4, 20, 0.2, 5, 8] })
+  expect(parseLiteLlm(text)).toEqual({ [OPUS_55]: [4, 20, 0.2, 5, 8], 'gpt-6-sol': [2, 10, 0.2, 2, 2] })
   expect(parseLiteLlm('not json')).toEqual({})
 })
 

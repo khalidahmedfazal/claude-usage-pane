@@ -1,6 +1,6 @@
 # usage-pane
 
-A Claude Code mod: a pane beside the chat with plan usage, session cost, repo state and token activity.
+A Claude Code mod: a pane beside the chat with Claude and Codex plan usage, session cost, repo state and token activity.
 
 ## Install
 
@@ -22,20 +22,21 @@ Open it with `/usage-pane`. `/usage-pane-scan` rescans transcripts now.
 
 | Section | Shows |
 |---|---|
-| USAGE | 5-hour and weekly plan limits as rings; the same figures in the status line |
+| USAGE | Claude 5-hour and weekly plan limits as rings; Codex's below them when Codex has run; the same figures in the status line |
 | SESSION | This session's cost and context use |
 | REPO | Branch, changes, release state and the newest handoff for the launch repo |
 | BRANCHES | Local branches, each against a chosen base |
 | OTHER REPOS | Git repos worked in over the last days, with their branch and change count |
-| ACTIVITY | Tokens, time and estimated cost per repo by day, week, month or year, plus a heatmap |
+| ACTIVITY | Claude and Codex tokens, time and estimated cost per repo by day, week, month or year, plus a heatmap |
 
 ## How ACTIVITY counts
 
-- Reads `~/.claude/projects/**/*.jsonl` incrementally into `~/.claude/usage-pane/ledger-YYYY-MM.json`.
+- Reads `~/.claude/projects/**/*.jsonl` and `~/.codex/sessions/**/*.jsonl` incrementally into `~/.claude/usage-pane/ledger-YYYY-MM.json`.
 - Each response goes to the git repo of its working folder.
 - A plain folder holding repos shows as one group with its repos and a "not in a repo" share.
 - In such a folder, a response moves to the child repo its tool calls name, and stays there until another repo is named.
-- Cost is an estimate from LiteLLM's public price list (`raw.githubusercontent.com`), with built-in prices as the fallback.
+- A git worktree counts under its main repo. A removed Codex worktree goes to the known repo whose `origin` matches the session's remote.
+- Cost is an estimate from LiteLLM's public price list (`raw.githubusercontent.com`), with built-in prices as the fallback. Claude and OpenAI `gpt-*` models are priced; a model LiteLLM lacks marks the figure partial (`+`).
 
 ## Conventions it reads
 

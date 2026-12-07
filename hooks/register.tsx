@@ -27,6 +27,8 @@ import {
 import { baseName, durationText, MONTHS, pathKey, PERIODS, tokensText } from './ledger.js'
 import type { Period } from './ledger.js'
 import { prices, refreshPrices } from './prices.js'
+import { codexPercent } from './codex.js'
+import type { CodexLimit, CodexLimits } from './codex.js'
 import { HEAT_GLYPHS, HEAT_TERMINAL_COLOR, heatmap, heatmapSvg, recentRepos, repoToday, reposView } from './repos.js'
 import type { HeatCell, Money, RepoRow } from './repos.js'
 import { runScan, sessionLaunchCwd, sessionTranscript, snapshot } from './scanner.js'
@@ -42,6 +44,8 @@ const SCAN_EVERY_MS = 2 * 60_000
 const KIND_SESSION = 'five_hour'
 const KIND_WEEKLY = 'seven_day'
 const FABLE_PATTERN = /fable/i
+const CODEX_LABEL = 'Codex'
+const CLAUDE_LABEL = 'Claude'
 
 const HOUR_MS = 3_600_000
 const WEEK_MS = 7 * 24 * HOUR_MS
@@ -202,7 +206,8 @@ function costBasis(view: CostView): string {
     : `vs your median ${usdText(view.median)} (${view.sessions} sessions)`
 }
 
-type Ring = { label: string; limit?: RateLimit }
+// note: replaces the reset line.
+type Ring = { label: string; limit?: RateLimit; note?: string }
 
 function colorFor(pct: number): string {
   return pct >= HIGH_AT ? COLOR_HIGH : pct >= WARN_AT ? COLOR_WARN : COLOR_OK
@@ -262,12 +267,43 @@ function weeklyPace(limit: RateLimit | undefined, now: number): string | undefin
     : `Pace: runs out ~${when(new Date(hitAt), now)}`
 }
 
-function statusText(list: readonly SessionRateLimit[]): string | undefined {
+// Codex part: `Codex 5h 3% · Week 2%`, each window left out when Codex has not reported it.
+function codexStatus(codex: CodexLimits | null, now: number): string | undefined {
+  if (!codex) return undefined
+  const parts = [
+    codex.session ? `5h ${pctText(codexPercent(codex.session, now))}` : null,
+    codex.weekly ? `Week ${pctText(codexPercent(codex.weekly, now))}` : null,
+  ].filter(Boolean)
+
+  return parts.length ? `${CODEX_LABEL} ${parts.join(' · ')}` : undefined
+}
+
+function statusText(list: readonly SessionRateLimit[], codex: CodexLimits | null, now: number): string | undefined {
   const session = list.find(l => l.kind === KIND_SESSION)
   const weekly = list.find(l => l.kind === KIND_WEEKLY)
-  if (!session && !weekly) return undefined
+  const claude = session || weekly ? `Session ${pctText(session?.percentUsed)} · Weekly ${pctText(weekly?.percentUsed)}` : null
+  const parts = [claude, codexStatus(codex, now)].filter(Boolean)
 
-  return `Session ${pctText(session?.percentUsed)} · Weekly ${pctText(weekly?.percentUsed)}`
+  return parts.length ? parts.join(' · ') : undefined
+}
+
+// Claude's limits as last measured; the status line is redrawn from them when Codex limits change.
+let claudeLimits: readonly SessionRateLimit[] = []
+
+function setStatus($: EngineInterface, list?: readonly SessionRateLimit[]): void {
+  if (list) claudeLimits = list
+  $.ui.status(statusText(claudeLimits, snapshot().codex, Date.now()))
+}
+
+function codexRing(label: string, limit: CodexLimit, now: number): Ring {
+  const isReset = limit.resetsAt <= now
+  const percentUsed = codexPercent(limit, now) ?? 0
+
+  return {
+    label,
+    limit: { kind: label, percentUsed, resetsAt: new Date(limit.resetsAt).toISOString() },
+    note: isReset ? `Reset ${when(new Date(limit.resetsAt), now)}` : undefined,
+  }
 }
 
 function bump(version: string, feats: number, fixes: number): string | null {
@@ -371,6 +407,7 @@ async function scanNow($: EngineInterface): Promise<void> {
   } catch (error) {
     lastScan = error instanceof Error ? error.message : String(error)
   }
+  setStatus($)
   await update($, ledgerRev, n => n + 1)
   void refreshOthers($)
 }
@@ -653,7 +690,7 @@ export const register: Register = on => {
     const usage = await $.session.usage()
     await update($, limits, () => usage.rateLimits)
     await update($, contextPercent, () => usage.context.percent ?? null)
-    $.ui.status(statusText(usage.rateLimits))
+    setStatus($, usage.rateLimits)
     if (usage.cost) await refreshCost($, usage.cost)
     // /clear starts a new session id, so its transcript is found again.
     tally = emptyTally()
@@ -677,7 +714,7 @@ export const register: Register = on => {
   on('session.measure', async ($, e, next) => {
     if (e.changed.includes('rateLimits')) {
       await update($, limits, () => e.rateLimits)
-      $.ui.status(statusText(e.rateLimits))
+      setStatus($, e.rateLimits)
     }
     if (e.changed.includes('context')) await update($, contextPercent, () => e.context.percent ?? null)
     if (e.changed.includes('cost') && e.cost) await refreshCost($, e.cost)
@@ -732,6 +769,13 @@ export const register: Register = on => {
       ...(fable ? [{ label: 'Fable', limit: fable }] : []),
     ]
     const pace = weeklyPace(rings[1]?.limit, now)
+    const codex = snap.codex
+    const codexRings: Ring[] = codex
+      ? [
+          ...(codex.session ? [codexRing('Session', codex.session, now)] : []),
+          ...(codex.weekly ? [codexRing('Weekly', codex.weekly, now)] : []),
+        ]
+      : []
     const isContextHigh = ctx !== null && ctx >= CONTEXT_WARN_AT
     const workParts = repo
       ? [
@@ -746,7 +790,7 @@ export const register: Register = on => {
 
     const { Box, Text, Button, Select } = $.ui.resolve(e)
 
-    const terminalRings = () => {
+    const terminalRings = (rings: Ring[]) => {
       if (e.surface !== 'terminal') return null
       const { Progress } = $.ui.resolve(e)
 
@@ -758,14 +802,14 @@ export const register: Register = on => {
                 {ring.label} {pctText(ring.limit?.percentUsed)}
               </Text>
               <Progress label={ring.label} value={ring.limit?.percentUsed ?? 0} max={100} />
-              <Text dimColor>{resetLine(ring.limit)}</Text>
+              <Text dimColor>{ring.note ?? resetLine(ring.limit)}</Text>
             </Box>
           ))}
         </Box>
       )
     }
 
-    const svgRings = () => {
+    const svgRings = (rings: Ring[]) => {
       if (e.surface === 'terminal') return null
       const { Svg } = $.ui.resolve(e)
 
@@ -783,7 +827,7 @@ export const register: Register = on => {
                 <Text bold>
                   {ring.label} {pctText(ring.limit?.percentUsed)}
                 </Text>
-                <Text dimColor>{resetLine(ring.limit)}</Text>
+                <Text dimColor>{ring.note ?? resetLine(ring.limit)}</Text>
               </Box>
             </Box>
           ))}
@@ -871,8 +915,16 @@ export const register: Register = on => {
           <Text bold dimColor>
             {SECTION_USAGE}
           </Text>
-          {terminalRings() ?? svgRings()}
+          {codexRings.length > 0 && <Text bold>{CLAUDE_LABEL}</Text>}
+          {terminalRings(rings) ?? svgRings(rings)}
           {pace && <Text>{pace}</Text>}
+          {codex && codexRings.length > 0 && (
+            <Box flexDirection="column" alignItems="center" gap={1}>
+              <Text bold>{CODEX_LABEL}</Text>
+              {terminalRings(codexRings) ?? svgRings(codexRings)}
+              <Text dimColor>As of {when(new Date(codex.at), now)}</Text>
+            </Box>
+          )}
         </Box>
 
         <Box

@@ -13,8 +13,9 @@ const RETRY_MS = 3_600_000
 // A fetched price this many times off the last good one is dropped as a bad edit upstream.
 export const MAX_CHANGE = 2
 const STORE_PRICES = 'prices'
-const PROVIDER = 'anthropic'
-const MODEL_PREFIX = 'claude-'
+// Provider -> model prefix kept from the LiteLLM file: Claude, and the GPT models Codex runs.
+const SOURCES: Record<string, string> = { anthropic: 'claude-', openai: 'gpt-' }
+const OPENAI = 'openai'
 const PER_MILLION = 1e6
 
 const OPUS_4: Price = [5, 25, 0.5, 6.25, 10]
@@ -80,7 +81,8 @@ function perMillion(perToken: number): number {
   return Math.round(perToken * PER_MILLION * 1e6) / 1e6
 }
 
-// Anthropic `claude-*` entries of the LiteLLM price file, per million tokens.
+// Anthropic `claude-*` and OpenAI `gpt-*` entries of the LiteLLM price file, per million tokens.
+// OpenAI bills no cache write, so its default is the input price, not Anthropic's 1.25x / 2x.
 export function parseLiteLlm(text: string): PriceTable {
   const out: PriceTable = {}
   let all: Record<string, LiteLlmEntry>
@@ -90,16 +92,18 @@ export function parseLiteLlm(text: string): PriceTable {
     return out
   }
   for (const [model, e] of Object.entries(all)) {
-    if (!model.startsWith(MODEL_PREFIX) || e?.litellm_provider !== PROVIDER) continue
+    const prefix = SOURCES[e?.litellm_provider ?? '']
+    if (!prefix || !model.startsWith(prefix)) continue
     const input = e.input_cost_per_token
     const output = e.output_cost_per_token
     if (!input || !output) continue
+    const isOpenAi = e.litellm_provider === OPENAI
     out[model] = [
       perMillion(input),
       perMillion(output),
       perMillion(e.cache_read_input_token_cost ?? input * 0.1),
-      perMillion(e.cache_creation_input_token_cost ?? input * 1.25),
-      perMillion(e.cache_creation_input_token_cost_above_1hr ?? input * 2),
+      perMillion(e.cache_creation_input_token_cost ?? input * (isOpenAi ? 1 : 1.25)),
+      perMillion(e.cache_creation_input_token_cost_above_1hr ?? input * (isOpenAi ? 1 : 2)),
     ]
   }
 
