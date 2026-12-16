@@ -1,6 +1,9 @@
 import { expect, test } from 'claude-code/testing'
+import type { On } from 'claude-code'
+import type { Engine } from 'claude-code/testing'
 
-import { utf8Bytes } from './ledger.js'
+import { LEDGER_VERSION, utf8Bytes } from './ledger.js'
+import type { Tokens } from './ledger.js'
 import type { Ledger } from './ledger.js'
 import type { ScanState } from './scanner.js'
 
@@ -11,6 +14,7 @@ const MODEL = 'gpt-6.1-sol'
 const DAY = '2026-12-06'
 const NOW = Date.parse(`${DAY}T10:00:00Z`)
 const LEDGER_FILE = `ledger-${DAY.slice(0, 7)}.json`
+const SCAN_FILE = 'scan.json'
 const ROLLOUT_DIR = '2026/12/06'
 const ROLLOUT = 'rollout-a.jsonl'
 // A removed Codex worktree: git no longer knows it, its session names the repo's remote.
@@ -51,8 +55,8 @@ const TEXT =
     tokens(4, 330, 200, 150, 20),
   ].join('\n') + '\n'
 
-test('Codex rollouts count per model under the repo their remote names, and keep the newest limits', async ($, on) => {
-  const files = new Map<string, string>()
+// Scans TEXT once over the saved data in files; files ends as written.
+async function scanOnce($: Engine, on: On, files: Map<string, string>): Promise<void> {
   const rel = (path: string, dir: string) => {
     const norm = path.replace(/\\/g, '/').replace(/\/+$/, '')
     const i = norm.indexOf(dir)
@@ -62,6 +66,11 @@ test('Codex rollouts count per model under the repo their remote names, and keep
   const dir = (name: string) => ({ name, kind: 'dir' as const, size: 0, mtimeMs: 0, isLink: false })
 
   on('fs.list', (_, e) => {
+    if (rel(e.path, '/.claude/usage-pane') === '') {
+      const ledgers = [...files.keys()].filter(n => n.startsWith('ledger-'))
+
+      return { value: ledgers.map(name => ({ name, kind: 'file' as const, size: 1, mtimeMs: 0, isLink: false })) }
+    }
     const p = rel(e.path, '/.codex/sessions')
     if (p === null) return { value: [] }
     const parts = p ? p.split('/') : []
@@ -87,11 +96,6 @@ test('Codex rollouts count per model under the repo their remote names, and keep
   on('fs.stat', () => {
     throw new Error('ENOENT')
   })
-  // Seeds one known repo so the remote lookup has something to match.
-  files.set(
-    'scan.json',
-    JSON.stringify({ version: 3, files: {}, recent: {}, old: {}, roots: {}, tops: [REPO.toLowerCase()], names: {} }),
-  )
   on('process.run', (_, e) => {
     const cwd = (e.init?.cwd ?? '').replace(/\\/g, '/').toLowerCase()
     const isRepo = cwd === REPO.toLowerCase()
@@ -127,14 +131,48 @@ test('Codex rollouts count per model under the repo their remote names, and keep
   on('session.start', (_, e) => ({ cwd: e.cwd }))
 
   await $.session.start({ cwd: '/', surface: 'vscode', isInteractive: true })
-  for (let i = 0; i < 200 && !files.has(LEDGER_FILE); i++) await new Promise(r => setTimeout(r, 10))
+  const saved = files.get(SCAN_FILE)
+  for (let i = 0; i < 200 && files.get(SCAN_FILE) === saved; i++) await new Promise(r => setTimeout(r, 10))
+}
+
+// Seeds one known repo so the remote lookup has something to match.
+const SEED = { version: 3, files: {}, recent: {}, old: {}, roots: {}, tops: [REPO.toLowerCase()], names: {} }
+
+test('Codex rollouts count per model under the repo their remote names, and keep the newest limits', async ($, on) => {
+  const files = new Map<string, string>([[SCAN_FILE, JSON.stringify(SEED)]])
+  await scanOnce($, on, files)
 
   const ledger = JSON.parse(files.get(LEDGER_FILE) ?? '{"days":{}}') as Ledger
   // input = input - cached; cache read = cached.
   expect(ledger.days[DAY]?.['c:/gh/api_r3']?.models[MODEL]).toEqual([90, 30, 210, 0, 0])
   expect(ledger.days[DAY]?.['c:/gh/r3-guards']).toBe(undefined)
 
-  const scan = JSON.parse(files.get('scan.json') ?? '{}') as ScanState
+  const scan = JSON.parse(files.get(SCAN_FILE) ?? '{}') as ScanState
   expect(scan.codex?.weekly?.percentUsed).toBe(4)
   expect(scan.codex?.session?.percentUsed).toBe(50)
+  expect(scan.codexLatest?.['c:/gh/api_r3']?.models[MODEL]).toEqual([90, 30, 210, 0, 0])
+  expect(scan.codexLatest?.['c:/gh/api_r3']?.at).toBe(Date.parse(at(4)))
+})
+
+test('a scan saved before codexLatest reads its rollouts again without counting twice', async ($, on) => {
+  // As the last version left it: the rollout read to its end, both responses counted, no codexLatest.
+  const key = `codex:${ROLLOUT_DIR}/${ROLLOUT}`
+  const size = utf8Bytes(TEXT)
+  const counted = (id: number, tokens: Tokens) => [`${key}#${id}`, [key, DAY, 'c:/gh/api_r3', MODEL, tokens]]
+  const scan = {
+    ...SEED,
+    files: { [key]: { o: size, s: size, c: GONE, u: 'https://github.com/Org/API_r3.git', m: MODEL, t: 330 } },
+    recent: Object.fromEntries([counted(110, [40, 10, 60, 0, 0]), counted(330, [50, 20, 150, 0, 0])]),
+  }
+  const ledger = { version: LEDGER_VERSION, days: { [DAY]: { 'c:/gh/api_r3': { models: { [MODEL]: [90, 30, 210, 0, 0] }, spans: [] } } } }
+  const files = new Map<string, string>([
+    [SCAN_FILE, JSON.stringify(scan)],
+    [LEDGER_FILE, JSON.stringify(ledger)],
+  ])
+  await scanOnce($, on, files)
+
+  const after = JSON.parse(files.get(LEDGER_FILE) ?? '{"days":{}}') as Ledger
+  expect(after.days[DAY]?.['c:/gh/api_r3']?.models[MODEL]).toEqual([90, 30, 210, 0, 0])
+  const saved = JSON.parse(files.get(SCAN_FILE) ?? '{}') as ScanState
+  expect(saved.codexLatest?.['c:/gh/api_r3']?.models[MODEL]).toEqual([90, 30, 210, 0, 0])
 })

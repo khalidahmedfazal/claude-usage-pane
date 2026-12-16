@@ -1,7 +1,7 @@
 import { expect, test } from 'claude-code/testing'
 
 import type { Tokens } from './ledger.js'
-import { BUILT_IN, costOf, costOfModels, mergePrices, parseLiteLlm, priceFor } from './prices.js'
+import { BUILT_IN, costOf, costOfModels, isFresh, mergePrices, parseLiteLlm, PRICES_VERSION, priceFor, REFRESH_MS } from './prices.js'
 import type { Price } from './prices.js'
 
 const OPUS_55 = 'claude-opus-5-5'
@@ -49,4 +49,13 @@ test('mergePrices takes new models and small changes, drops a jump past 2x', () 
   expect(mergePrices(last, { [OPUS_55]: cheaper })[OPUS_55]).toEqual(cheaper)
   expect(mergePrices(last, { [OPUS_55]: jump })[OPUS_55]).toEqual(last[OPUS_55])
   expect(mergePrices(last, { 'claude-new-1': fresh })['claude-new-1']).toEqual(fresh)
+})
+
+test('a table from an older parser is stale though under a day old', () => {
+  const NOW = 1_800_000_000_000
+  const table = { [OPUS_55]: [4, 20, 0.2, 5, 8] as Price }
+  expect(isFresh({ fetchedAt: NOW - 60_000, table }, NOW)).toBe(false)
+  expect(isFresh({ fetchedAt: NOW - 60_000, table, v: PRICES_VERSION }, NOW)).toBe(true)
+  expect(isFresh({ fetchedAt: NOW - REFRESH_MS, table, v: PRICES_VERSION }, NOW)).toBe(false)
+  expect(isFresh(null, NOW)).toBe(false)
 })

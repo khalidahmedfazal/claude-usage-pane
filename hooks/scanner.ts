@@ -15,10 +15,14 @@ import {
   pathKey,
   repoDay,
   utf8Bytes,
+  zeroTokens,
 } from './ledger.js'
 import type { Ledger, LineEvent, Response, Tokens } from './ledger.js'
 import { parseCodexLine, remoteKey } from './codex.js'
 import type { CodexEvent, CodexLimits } from './codex.js'
+
+// A repo's newest Codex rollout: its file key, last activity and tokens per model.
+export type CodexSession = { file: string; at: number; models: Record<string, Tokens> }
 
 // A bump rescans every transcript; data from deleted transcripts is lost then.
 export const SCAN_VERSION = 3
@@ -75,12 +79,14 @@ export type ScanState = {
   remotes?: Record<string, string>
   // Newest Codex plan limits seen in any rollout.
   codex?: CodexLimits | null
+  // Repo key -> its newest Codex session; missing in a scan saved before it existed.
+  codexLatest?: Record<string, CodexSession>
 }
 
 export type ScanResult = { isOwner: boolean; files: number; bytes: number; responses: number; ms: number }
 
 function emptyScan(): ScanState {
-  return { version: SCAN_VERSION, files: {}, recent: {}, old: {}, roots: {}, tops: [], names: {}, remotes: {}, codex: null }
+  return { version: SCAN_VERSION, files: {}, recent: {}, old: {}, roots: {}, tops: [], names: {}, remotes: {}, codex: null, codexLatest: {} }
 }
 
 export function claudeHome($: EngineInterface): string | null {
@@ -130,6 +136,7 @@ export type Snapshot = {
   names: Record<string, string>
   tops: string[]
   codex: CodexLimits | null
+  codexLatest: Record<string, CodexSession>
   savedAt: number
 }
 
@@ -139,7 +146,7 @@ let loadedAt = -1
 const dirtyMonths = new Set<string>()
 
 export function snapshot(): Snapshot {
-  return { ledger, names: scan?.names ?? {}, tops: scan?.tops ?? [], codex: scan?.codex ?? null, savedAt: loadedAt }
+  return { ledger, names: scan?.names ?? {}, tops: scan?.tops ?? [], codex: scan?.codex ?? null, codexLatest: scan?.codexLatest ?? {}, savedAt: loadedAt }
 }
 
 async function loadAll($: EngineInterface, dir: string): Promise<void> {
@@ -413,7 +420,35 @@ async function codexLine($: EngineInterface, state: ScanState, t: Transcript, fs
   addActivity(day, repo, ev.ts)
   const id = `${t.key}#${ev.total ?? ev.ts}`
 
-  return count(state, t.key, day, repo, { id, model: fs.m ?? CODEX_UNKNOWN_MODEL, tokens: ev.tokens })
+  const model = fs.m ?? CODEX_UNKNOWN_MODEL
+  noteSession(state, repo, t.key, ev.ts, model, ev.tokens)
+
+  return count(state, t.key, day, repo, { id, model, tokens: ev.tokens })
+}
+
+// Keeps each repo's newest Codex session; an older session's lines change nothing.
+function noteSession(state: ScanState, repo: string, file: string, ts: number, model: string, tokens: Tokens): void {
+  const latest = (state.codexLatest ??= {})
+  let s = latest[repo]
+  if (s?.file !== file) {
+    if (s && s.at > ts) return
+    s = latest[repo] = { file, at: ts, models: {} }
+  }
+  s.at = Math.max(s.at, ts)
+  addTokens((s.models[model] ??= zeroTokens()), tokens)
+}
+
+// A scan saved before codexLatest existed reads its Codex rollouts again; count() replaces, so nothing doubles.
+function backfillCodex(state: ScanState): void {
+  if (state.codexLatest) return
+  state.codexLatest = {}
+  for (const [key, f] of Object.entries(state.files)) {
+    if (!key.startsWith(CODEX_PREFIX)) continue
+    f.o = 0
+    f.s = 0
+    f.skip = false
+    delete f.t
+  }
 }
 
 // Consumes whole lines from one transcript; returns bytes read and new responses.
@@ -486,6 +521,7 @@ export async function runScan($: EngineInterface, owner: string): Promise<ScanRe
     }
     await refreshSnapshot($)
     const state = scan ?? (scan = emptyScan())
+    backfillCodex(state)
 
     const transcripts = [
       ...(await listTranscripts($, `${home}/${PROJECTS_DIR}`)),

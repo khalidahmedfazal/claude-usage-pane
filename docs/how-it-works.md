@@ -1,6 +1,6 @@
 # How usage-pane works
 
-Last verified: 2026-12-07
+Last verified: 2026-12-16
 
 ACTIVITY, OTHER REPOS, the REPO figures and the Codex limits come from one scan of Claude Code transcripts and Codex rollouts.
 
@@ -38,6 +38,11 @@ flowchart LR
 - A reading is as new as the last Codex turn: the pane says "As of", and a window past its reset reads 0%.
 - The format is Codex's own and undocumented; a line that does not parse is skipped.
 
+## Newest Codex session
+
+- The scan keeps, per repo, its newest Codex session: last activity and tokens per model. SESSION shows it.
+- A scan saved before 1.2.0 reads its Codex rollouts once more to fill this; ledger totals do not change.
+
 ## What a ledger row holds
 
 - Key: day, then repo path (lowercase, forward slashes).
@@ -67,4 +72,6 @@ flowchart LR
 
 - Estimate only: tokens × per-model price, each token kind priced apart.
 - A model with no price adds nothing and marks the figure partial: a `+` after it, as in `~$5.38+`.
-- Prices: built-in table, replaced by LiteLLM's public list once a day. Kept from it: `anthropic` `claude-*` and `openai` `gpt-*` entries. A fetched price that moved more than 2× from the last good one is dropped as a bad upstream edit.
+- Prices: built-in table (Claude and GPT), updated from LiteLLM's public list once a day. Kept from it: `anthropic` `claude-*` and `openai` `gpt-*` entries. A fetched price that moved more than 2× from the last good one is dropped as a bad upstream edit.
+- Stored prices carry a parser version (`PRICES_VERSION`); a table from an older one is fetched again at once.
+- `/usage-pane-scan` ends with the price source and the last download error. It is left out when another session did the scan.

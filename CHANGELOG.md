@@ -1,5 +1,12 @@
 # Changelog
 
+## 2026-12-16 — 1.2.0
+
+- Fixed: `gpt-*` models showed `~$0.00+` when the price list could not be downloaded. GPT prices are now built in.
+- Price download waits up to 120 s (was 30 s); `/usage-pane-scan` says where prices came from and why a download failed.
+- SESSION: a line for this repo's newest Codex session, with models, tokens, cost and time.
+- REPO: today's tokens and cost per model, when two or more models ran.
+
 ## 2026-12-07 — 1.1.0
 
 - USAGE: Codex 5-hour and weekly limits as a second ring row, with the time of the reading.

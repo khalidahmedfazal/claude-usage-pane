@@ -34,6 +34,14 @@ function money(models: Record<string, Tokens>, table: PriceTable): Money {
   return { usd, isPartial: unpriced.length > 0 }
 }
 
+// Models by cost, then tokens; models with no tokens left out.
+export function modelRows(models: Record<string, Tokens>, table: PriceTable): ModelRow[] {
+  return Object.entries(models)
+    .map(([model, t]) => ({ model, tokens: totalTokens(t), ...money({ [model]: t }, table) }))
+    .filter(m => m.tokens > 0)
+    .sort((a, b) => b.usd - a.usd || b.tokens - a.tokens)
+}
+
 export const OWN_SHARE = 'not in a repo'
 
 function isUnder(key: string, folder: string): boolean {
@@ -99,10 +107,7 @@ export function reposView(
 ): ReposView {
   const range = periodRange(period, offset, now, ledger)
   const s = summarize(ledger, range)
-  const models = Object.entries(s.models)
-    .map(([model, t]) => ({ model, tokens: totalTokens(t), ...money({ [model]: t }, table) }))
-    .filter(m => m.tokens > 0)
-    .sort((a, b) => b.usd - a.usd || b.tokens - a.tokens)
+  const models = modelRows(s.models, table)
   const flat = s.repos.map(r => ({
     repo: r.repo,
     name: names[r.repo] ?? baseName(r.repo),
@@ -125,12 +130,12 @@ export function reposView(
 
 // --- REPO box: the launch repo today, and other repos worked in lately ---
 
-export type RepoToday = Money & { tokens: number; ms: number }
+export type RepoToday = Money & { tokens: number; ms: number; models: ModelRow[] }
 
 export function repoToday(ledger: Ledger, key: string, table: PriceTable, now: number): RepoToday | null {
   const r = summarize(ledger, periodRange('day', 0, now)).repos.find(x => x.repo === key)
 
-  return r ? { tokens: totalTokens(r.tokens), ms: r.ms, ...money(r.models, table) } : null
+  return r ? { tokens: totalTokens(r.tokens), ms: r.ms, ...money(r.models, table), models: modelRows(r.models, table) } : null
 }
 
 export type RecentRepo = { key: string; name: string; lastAt: number }

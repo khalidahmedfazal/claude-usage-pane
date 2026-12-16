@@ -26,10 +26,10 @@ import {
 } from './branches.js'
 import { baseName, durationText, MONTHS, pathKey, PERIODS, tokensText } from './ledger.js'
 import type { Period } from './ledger.js'
-import { prices, refreshPrices } from './prices.js'
+import { priceNote, prices, refreshPrices } from './prices.js'
 import { codexPercent } from './codex.js'
 import type { CodexLimit, CodexLimits } from './codex.js'
-import { HEAT_GLYPHS, HEAT_TERMINAL_COLOR, heatmap, heatmapSvg, recentRepos, repoToday, reposView } from './repos.js'
+import { HEAT_GLYPHS, HEAT_TERMINAL_COLOR, heatmap, heatmapSvg, modelRows, recentRepos, repoToday, reposView } from './repos.js'
 import type { HeatCell, Money, RepoRow } from './repos.js'
 import { runScan, sessionLaunchCwd, sessionTranscript, snapshot } from './scanner.js'
 import type { ScanResult } from './scanner.js'
@@ -542,7 +542,8 @@ function scanText(scan: ScanResult | string | null): string {
   if (typeof scan === 'string') return `Scan failed: ${scan}`
   if (!scan.isOwner) return `Another session is scanning; reloaded its data (${scan.ms} ms).`
 
-  return `Scanned ${scan.files} files, ${(scan.bytes / 1e6).toFixed(1)} MB, ${scan.responses} new responses in ${(scan.ms / 1000).toFixed(1)} s.`
+  return `Scanned ${scan.files} files, ${(scan.bytes / 1e6).toFixed(1)} MB, ${scan.responses} new responses in ${(scan.ms / 1000).toFixed(1)} s.
+${priceNote()}`
 }
 
 let isRefreshing = false
@@ -755,6 +756,17 @@ export const register: Register = on => {
     const summary = repo?.base ? branchSummary(repo.branches, repo.compareTo ?? repo.base) : ''
     const cache = cacheLine(sess, now)
     const today = repo ? repoToday(snap.ledger, repo.key, prices(), now) : null
+    const codexSession = repo ? snap.codexLatest[repo.key] : undefined
+    const codexModels = codexSession ? modelRows(codexSession.models, prices()) : []
+    const codexSessionLine =
+      codexSession && codexModels.length > 0
+        ? [
+            `${CODEX_LABEL}  ${codexModels.map(m => modelName(m.model)).join(', ')}`,
+            `${tokensText(codexModels.reduce((n, m) => n + m.tokens, 0))} tokens`,
+            moneyText({ usd: codexModels.reduce((n, m) => n + m.usd, 0), isPartial: codexModels.some(m => m.isPartial) }),
+            when(new Date(codexSession.at), now),
+          ].join('  ·  ')
+        : null
     const repos = reposView(snap.ledger, snap.names, snap.tops, prices(), chosen, back, now, expanded ? Infinity : REPO_ROWS)
     const heatWeeks =
       e.surface === 'terminal'
@@ -963,6 +975,10 @@ export const register: Register = on => {
               <Text dimColor>API-price estimate  ·  {costBasis(spend)}</Text>
             </Box>
           )}
+          {codexSessionLine && (
+            // This repo's newest Codex session; Codex runs apart from this chat.
+            <Text dimColor>{codexSessionLine}</Text>
+          )}
           {isContextHigh && (
             <Box flexDirection="row" gap={1} alignItems="center">
               <Text color="error" bold>
@@ -991,6 +1007,12 @@ export const register: Register = on => {
                     Today {tokensText(today.tokens)} tokens  ·  {durationText(today.ms)}  ·  {moneyText(today)}
                   </Text>
                 )}
+                {today && today.models.length > 1 &&
+                  today.models.map(m => (
+                    <Text key={`today-${m.model}`} dimColor>
+                      {modelName(m.model)}  ·  {tokensText(m.tokens)}  ·  {moneyText(m)}
+                    </Text>
+                  ))}
                 {repo?.isChangelogStale && <Text color={ALERT_COLOR}>{CHANGELOG} not updated</Text>}
                 {repo?.release && (
                   // One row: the release state (alert colour while feat/fix commits wait), then whether it was announced.

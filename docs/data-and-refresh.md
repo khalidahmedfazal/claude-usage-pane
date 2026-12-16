@@ -1,13 +1,13 @@
 # Data and refresh
 
-Last verified: 2026-12-07
+Last verified: 2026-12-16
 
 ## Files written
 
 | Path | Holds |
 |---|---|
 | `~/.claude/usage-pane/ledger-YYYY-MM.json` | Per-day, per-repo tokens and time spans |
-| `~/.claude/usage-pane/scan.json` | Scan state: offsets, recent responses, git repo list, names, repo remotes, newest Codex limits |
+| `~/.claude/usage-pane/scan.json` | Scan state: offsets, recent responses, git repo list, names, repo remotes, newest Codex limits, newest Codex session per repo |
 | `~/.claude/usage-pane/scan.lock` | Which session is scanning, with a heartbeat |
 
 - The mod also keeps session cost history and fetched prices in `$.store`, which survives sessions.
@@ -32,7 +32,7 @@ Last verified: 2026-12-07
 | Git state (branch, changes, other repos) | 1 min |
 | `git fetch` of the launch repo | 15 min |
 | Clock-driven redraw | 1 min |
-| Price list | 24 h (retry after 1 h on failure) |
+| Price list | 24 h (120 s timeout, retry after 1 h on failure) |
 
 ## Network
 
