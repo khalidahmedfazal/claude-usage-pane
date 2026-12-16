@@ -43,6 +43,7 @@ export const BUILT_IN: PriceTable = {
   'claude-sonnet-4-5': SONNET_4,
   'claude-haiku-5-5': [0.1, 0.5, 0.01, 0.125, 0.2],
   'claude-haiku-4-5': [1, 5, 0.1, 1.25, 2],
+  'gpt-6.3-astra': [8, 40, 0.4, 8, 8],
   'gpt-6.2-astra': [8, 40, 0.4, 8, 8],
   'gpt-6.2-sol': GPT_SOL,
   'gpt-6.1-sol': GPT_SOL,

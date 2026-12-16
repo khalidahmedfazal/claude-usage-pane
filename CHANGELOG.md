@@ -1,5 +1,9 @@
 # Changelog
 
+## 2026-12-16 — 1.2.1
+
+- Added: built-in price for `gpt-6.3-astra`.
+
 ## 2026-12-16 — 1.2.0
 
 - Fixed: `gpt-*` models showed `~$0.00+` when the price list could not be downloaded. GPT prices are now built in.

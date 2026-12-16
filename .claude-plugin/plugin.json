@@ -1,6 +1,6 @@
 {
   "name": "usage-pane",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "Pane with Claude and Codex plan usage rings, status line figures, git and release state, handoff and session cost",
   "author": {
     "name": "Khalid A. Fazal"
