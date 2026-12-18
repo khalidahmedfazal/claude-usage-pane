@@ -1,5 +1,12 @@
 # Changelog
 
+## 2026-12-18 — 1.3.0
+
+<!-- AI-drafted, unreviewed (2026-12-18) -->
+
+- Added an activity strip above the input for Claude sessions, running subagents, and Codex jobs launched by Claude.
+- Sessions waiting for an approval or answer appear first.
+
 ## 2026-12-16 — 1.2.1
 
 - Added: built-in price for `gpt-6.3-astra`.

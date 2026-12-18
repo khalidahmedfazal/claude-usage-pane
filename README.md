@@ -18,6 +18,10 @@ claude plugin install usage-pane --marketplace khalidahmedfazal/claude-usage-pan
 
 Open it with `/usage-pane`. `/usage-pane-scan` rescans transcripts now.
 
+<!-- AI-drafted, unreviewed (2026-12-18) -->
+
+The live strip above the input shows which Claude sessions need you, how many subagents are running, and the state of Codex jobs launched from Claude. Select **Show activity** for the list.
+
 ## Sections
 
 | Section | Shows |
@@ -56,6 +60,7 @@ Weeks start on Sunday.
 
 - [How it works](docs/how-it-works.md)
 - [Data and refresh](docs/data-and-refresh.md)
+- [Live activity](docs/live-activity.md)
 
 ## Changelog
 

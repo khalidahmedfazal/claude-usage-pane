@@ -26,12 +26,13 @@ import {
 } from './branches.js'
 import { baseName, durationText, MONTHS, pathKey, PERIODS, tokensText } from './ledger.js'
 import type { Period } from './ledger.js'
+import { collectClaude, collectCodex, finishAgent, INPUT, POLL_MS, publishAgents, QUEUED, RUNNING, startAgent, STATUS_ORDER, STATUS_TEXT } from './live.js'
 import { priceNote, prices, refreshPrices } from './prices.js'
 import { codexPercent } from './codex.js'
 import type { CodexLimit, CodexLimits } from './codex.js'
 import { HEAT_GLYPHS, HEAT_TERMINAL_COLOR, heatmap, heatmapSvg, modelRows, recentRepos, repoToday, reposView } from './repos.js'
 import type { HeatCell, Money, RepoRow } from './repos.js'
-import { runScan, sessionLaunchCwd, sessionTranscript, snapshot } from './scanner.js'
+import { claudeHome, runScan, sessionLaunchCwd, sessionTranscript, snapshot } from './scanner.js'
 import type { ScanResult } from './scanner.js'
 import { emptyTally, figures, readSession, TTL_1H_MS } from './session.js'
 
@@ -678,8 +679,46 @@ function branchFigures(b: BranchRow, isCurrent: boolean, now: number): string {
     .join('  ·  ')
 }
 
+const liveRows = atom({ plugin: 'usage-pane', key: 'liveRows' } as const, [], { shape: 'live-rows-1' })
+const liveExpanded = atom({ plugin: 'usage-pane', key: 'liveExpanded' } as const, false, { shape: 'live-expanded-1' })
+
+let polling = false
+let liveSurface = false
+let rowsJson = ''
+
+async function refreshLive($: EngineInterface, home: string): Promise<void> {
+  if (polling) return
+  polling = true
+  try {
+    const id = await $.session.id()
+    const now = await $.clock.now()
+    await publishAgents($, home, id, now)
+    if (!liveSurface) return
+    const [sessions, jobs] = await Promise.all([collectClaude($, home, id, now), collectCodex($, home, now)])
+    const rows = [...(sessions ?? []), ...jobs]
+      .sort((a, b) => STATUS_ORDER.indexOf(a.status) - STATUS_ORDER.indexOf(b.status) || a.label.localeCompare(b.label) || a.key.localeCompare(b.key))
+    const next = JSON.stringify(rows)
+    if (next !== rowsJson || (rows.length > 0 && !(await read($, liveRows)).length)) {
+      await update($, liveRows, () => rows)
+      rowsJson = next
+    }
+  } finally {
+    polling = false
+  }
+}
+
+function startLive($: EngineInterface): void {
+  const home = claudeHome($)
+  if (!home) return
+  void refreshLive($, home).catch(() => {})
+  $.clock.every(POLL_MS, () => refreshLive($, home))
+}
+
+
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
+    liveSurface = e.isInteractive
+    startLive($)
     await $.command.register({
       name: COMMAND,
       description: 'Open the usage pane',
@@ -736,6 +775,45 @@ export const register: Register = on => {
 
     return { text: scanText(lastScan) }
   }).catch(() => ({ text: 'Scan failed; see claude --debug.' }))
+
+  on('turn.start', ($, e, next) => {
+    if (e.agentId) startAgent(e.agentId, e.turnId)
+    return next(e)
+  })
+
+  on('turn.complete', ($, e, next) => {
+    if (e.agentId) finishAgent(e.agentId, e.turnId)
+    return next(e)
+  })
+
+  // AI-drafted, unreviewed (2026-12-18)
+  on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
+    // VS Code attaches its render surface after session.start.
+    liveSurface = true
+    const rows = await read($, liveRows)
+    if (!rows.length) return next(e)
+    const expanded = await read($, liveExpanded)
+    const { Box, Text, Button } = $.ui.resolve(e)
+    const requests = rows.filter(row => row.status === INPUT)
+    const running = rows.filter(row => row.status === RUNNING || row.status === QUEUED)
+    const summary = [requests.length && `${requests.length} need${requests.length === 1 ? 's' : ''} input`, running.length && `${running.length} active`]
+      .filter(Boolean).join(' · ') || `${rows.length} open or recent`
+    const head = requests[0] ?? running[0]
+    return (
+      <Box flexDirection="column">
+        <Box flexDirection="row" gap={1}>
+          <Text bold color={requests.length ? 'yellow' : undefined}>{summary}</Text>
+          <Button key="live-details" label={expanded ? 'Hide activity' : 'Show activity'} onPress={() => update($, liveExpanded, open => !open)} />
+        </Box>
+        {head && !expanded && <Text color={head.status === INPUT ? 'yellow' : undefined}>{head.label}{head.detail ? ` · ${head.detail}` : ''}</Text>}
+        {expanded && rows.map(row => (
+          <Text key={row.key} color={row.status === INPUT ? 'yellow' : undefined}>
+            {STATUS_TEXT[row.status]} · {row.source} · {row.label}{row.detail ? ` · ${row.detail}` : ''}
+          </Text>
+        ))}
+      </Box>
+    )
+  })
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const now = await $.clock.now()

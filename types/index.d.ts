@@ -73,9 +73,19 @@ export type CostView = {
 // The ACTIVITY period; hooks/ledger.ts names it Period.
 export type ReposPeriod = 'day' | 'week' | 'month' | 'year' | 'all'
 
+export type LiveRow = {
+  key: string
+  source: 'Claude' | 'Codex'
+  label: string
+  status: 'input' | 'running' | 'queued' | 'idle' | 'done' | 'failed' | 'stopped'
+  detail: string
+}
+
 declare module 'claude-code' {
   interface PluginState {
     'usage-pane': {
+      liveRows: Shaped<LiveRow[]>
+      liveExpanded: Shaped<boolean>
       limits: Shaped<RateLimit[]>
       contextPercent: Shaped<number | null>
       git: Shaped<GitState | null>
