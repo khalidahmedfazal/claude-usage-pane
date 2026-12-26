@@ -1,5 +1,13 @@
 # Changelog
 
+## 2026-12-26 — 1.3.1
+
+<!-- AI-drafted, unreviewed (2026-12-26) -->
+
+Starts far fewer background processes.
+
+- Fixed: the activity strip no longer runs `claude agents` every 5 seconds. Each session writes its own state and the strip reads those files. Sessions without the mod no longer show.
+
 ## 2026-12-18 — 1.3.0
 
 <!-- AI-drafted, unreviewed (2026-12-18) -->

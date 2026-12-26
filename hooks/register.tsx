@@ -26,7 +26,7 @@ import {
 } from './branches.js'
 import { baseName, durationText, MONTHS, pathKey, PERIODS, tokensText } from './ledger.js'
 import type { Period } from './ledger.js'
-import { collectClaude, collectCodex, finishAgent, INPUT, POLL_MS, publishAgents, QUEUED, RUNNING, startAgent, STATUS_ORDER, STATUS_TEXT } from './live.js'
+import { collectClaude, collectCodex, finishAgent, INPUT, POLL_MS, publishSession, QUEUED, removeSession, RUNNING, setState, startAgent, STATUS_ORDER, STATUS_TEXT } from './live.js'
 import { priceNote, prices, refreshPrices } from './prices.js'
 import { codexPercent } from './codex.js'
 import type { CodexLimit, CodexLimits } from './codex.js'
@@ -692,10 +692,10 @@ async function refreshLive($: EngineInterface, home: string): Promise<void> {
   try {
     const id = await $.session.id()
     const now = await $.clock.now()
-    await publishAgents($, home, id, now)
+    await publishSession($, home, id, now)
     if (!liveSurface) return
-    const [sessions, jobs] = await Promise.all([collectClaude($, home, id, now), collectCodex($, home, now)])
-    const rows = [...(sessions ?? []), ...jobs]
+    const [sessions, jobs] = await Promise.all([collectClaude($, home, now), collectCodex($, home, now)])
+    const rows = [...sessions, ...jobs]
       .sort((a, b) => STATUS_ORDER.indexOf(a.status) - STATUS_ORDER.indexOf(b.status) || a.label.localeCompare(b.label) || a.key.localeCompare(b.key))
     const next = JSON.stringify(rows)
     if (next !== rowsJson || (rows.length > 0 && !(await read($, liveRows)).length)) {
@@ -775,6 +775,19 @@ export const register: Register = on => {
 
     return { text: scanText(lastScan) }
   }).catch(() => ({ text: 'Scan failed; see claude --debug.' }))
+
+  on('session.state', async ($, e, next) => {
+    setState(e)
+    const home = claudeHome($)
+    if (home) void refreshLive($, home).catch(() => {})
+    return next(e)
+  })
+
+  on('session.end', async ($, e, next) => {
+    const home = claudeHome($)
+    if (home) await removeSession($, home, e.sessionId)
+    return next(e)
+  })
 
   on('turn.start', ($, e, next) => {
     if (e.agentId) startAgent(e.agentId, e.turnId)

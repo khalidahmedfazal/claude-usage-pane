@@ -1,13 +1,18 @@
-import type { EngineInterface } from 'claude-code'
+import type { EngineInterface, SessionState } from 'claude-code'
 import type { LiveRow } from '../types'
 import { baseName } from './ledger.js'
 
 export const POLL_MS = 5_000
 const READ_TIMEOUT_MS = 4_000
-const AGENT_TTL_MS = 30_000
+const HEARTBEAT_MS = 30_000
+const LIVE_TTL_MS = 90_000
+const LIVE_KEEP_MS = 24 * 3_600_000
 const RECENT_MS = 2 * 60_000
-const SESSION_LIST = ['claude', 'agents', '--json']
-const WINDOWS_SESSION_LIST = ['cmd.exe', '/d', '/c', ...SESSION_LIST]
+const LIVE_DIR = 'usage-pane'
+const LIVE_FILE = /^live-agents-[a-z0-9-]{1,80}\.json$/i
+// Claude Code's own record per running session; only the name is read, and it is undocumented.
+const SESSIONS_DIR = 'sessions'
+const SESSION_FILE = /^\d+\.json$/
 const CODEX_STATE_DIR = 'plugins/data/codex-openai-codex/state'
 const LIVE_FILE_ID = /^[a-z0-9-]{1,80}$/i
 const PID_PROBE = `
@@ -21,7 +26,7 @@ console.log(JSON.stringify(live))
 export const INPUT = 'input'
 export const RUNNING = 'running'
 export const QUEUED = 'queued'
-const IDLE = 'idle'
+const IDLE = 'idle' as const
 const DONE = 'done'
 const FAILED = 'failed'
 const STOPPED = 'stopped'
@@ -29,17 +34,11 @@ const CLAUDE = 'Claude'
 const CODEX = 'Codex'
 export const STATUS_ORDER = [INPUT, RUNNING, QUEUED, FAILED, STOPPED, DONE, IDLE]
 
-type ClaudeSession = {
-  id?: string
-  sessionId?: string
-  pid?: number
-  cwd?: string
-  name?: string
-  state?: string
-  status?: string
-  waitingFor?: string
-}
-type AgentCount = { count: number; at: number }
+const BUSY = 'busy'
+const WAITING = 'waiting'
+
+// What each session writes about itself; `count` is its running subagents.
+type LiveSession = SessionState & { sessionId: string; name: string; cwd: string; count: number; at: number }
 type CodexJob = {
   id?: string
   kind?: string
@@ -54,14 +53,16 @@ type CodexJob = {
 type CodexState = { version?: number; jobs?: CodexJob[] }
 
 const activeAgents = new Map<string, string>()
-let lastPublished = 0
+let ownState: SessionState | null = null
+let lastPublished = ''
+let lastPublishedAt = 0
 
 function parse<T>(text: string): T | null {
   try { return JSON.parse(text) as T } catch { return null }
 }
 
 function agentFile(home: string, id: string): string {
-  return `${home}/usage-pane/live-agents-${id}.json`
+  return `${home}/${LIVE_DIR}/live-agents-${id}.json`
 }
 
 function label(value?: string): string {
@@ -72,18 +73,17 @@ function folder(value?: string): string {
   return label(typeof value === 'string' ? baseName(value.replace(/\\/g, '/')) : '')
 }
 
-function sessionRow(session: ClaudeSession, agents: number): LiveRow | null {
-  const key = session.id || session.sessionId || session.pid
-  if (!key) return null
-  const { status, state, waitingFor } = session
-  const blocked = status === 'waiting' || state === 'blocked'
-  const running = status === 'busy' || state === 'working' || agents > 0
+function sessionRow(session: LiveSession): LiveRow | null {
+  // A file from an older version holds a count only.
+  if (!session.sessionId || !session.status) return null
+  const agents = Number.isInteger(session.count) && session.count > 0 ? session.count : 0
+  const blocked = session.status === WAITING
   return {
-    key: `${CLAUDE}-${key}-${session.pid ?? ''}`,
+    key: `${CLAUDE}-${session.sessionId}`,
     source: CLAUDE,
     label: label(session.name) || folder(session.cwd) || CLAUDE,
-    status: blocked ? INPUT : running ? RUNNING : IDLE,
-    detail: blocked ? label(waitingFor) : agents ? `${agents} subagent${agents === 1 ? '' : 's'} running` : '',
+    status: blocked ? INPUT : session.status === BUSY || agents > 0 ? RUNNING : IDLE,
+    detail: blocked ? label(session.waitingFor) : agents ? `${agents} subagent${agents === 1 ? '' : 's'} running` : '',
   }
 }
 
@@ -114,27 +114,52 @@ function codexRow(job: CodexJob, workspace: string, now: number, livePids: Set<s
   }
 }
 
-export async function publishAgents($: EngineInterface, home: string, id: string, now: number): Promise<void> {
-  const count = activeAgents.size
-  if (LIVE_FILE_ID.test(id) && (count > 0 || lastPublished > 0)) {
-    await $.fs.write(agentFile(home, id), JSON.stringify({ count, at: now })).catch(() => {})
-    lastPublished = count
-  }
+export function setState(state: SessionState): void {
+  ownState = state
 }
 
-export async function collectClaude($: EngineInterface, home: string, id: string, now: number): Promise<LiveRow[] | null> {
-  const count = activeAgents.size
-  const args = /^[a-z]:\//i.test(home) ? WINDOWS_SESSION_LIST : SESSION_LIST
-  const result = await $.process.run(args, { cwd: home, timeoutMs: READ_TIMEOUT_MS }).catch(() => null)
-  const sessions = result?.exitCode === 0 ? parse<ClaudeSession[]>(result.stdout) : null
-  if (!Array.isArray(sessions)) return null
-  const rows = await Promise.all(sessions.filter(session => session && typeof session === 'object').map(async session => {
-    const sessionId = session.sessionId
-    if (!sessionId || !LIVE_FILE_ID.test(sessionId)) return sessionRow(session, 0)
-    if (sessionId === id) return sessionRow(session, count)
-    const saved = parse<AgentCount>(await $.fs.read(agentFile(home, sessionId)).catch(() => ''))
-    const fresh = saved && now >= saved.at && now - saved.at < AGENT_TTL_MS && Number.isInteger(saved.count) && saved.count > 0
-    return sessionRow(session, fresh ? saved.count : 0)
+async function sessionName($: EngineInterface, home: string, id: string): Promise<string> {
+  const dir = `${home}/${SESSIONS_DIR}`
+  const entries = await $.fs.list(dir).catch(() => [])
+  for (const entry of entries.filter(found => SESSION_FILE.test(found.name))) {
+    const saved = parse<{ sessionId?: string; name?: string }>(await $.fs.read(`${dir}/${entry.name}`).catch(() => ''))
+    if (saved?.sessionId === id) return label(saved.name)
+  }
+  return ''
+}
+
+// Writes this session's row on a change, and as a heartbeat; no process is started for it.
+export async function publishSession($: EngineInterface, home: string, id: string, now: number): Promise<void> {
+  if (!LIVE_FILE_ID.test(id)) return
+  ownState ??= (await $.session.info().catch(() => null))?.state ?? null
+  const { status, waitingFor } = ownState ?? { status: IDLE }
+  const change = JSON.stringify([id, status, waitingFor, activeAgents.size])
+  if (change === lastPublished && now - lastPublishedAt < HEARTBEAT_MS) return
+  const [name, cwd] = await Promise.all([sessionName($, home, id), $.session.cwd()])
+  const row: LiveSession = { sessionId: id, name, cwd, status, waitingFor, count: activeAgents.size, at: now }
+  const isWritten = await $.fs.write(agentFile(home, id), JSON.stringify(row)).then(() => true, () => false)
+  if (!isWritten) return
+  lastPublished = change
+  lastPublishedAt = now
+}
+
+export async function removeSession($: EngineInterface, home: string, id: string): Promise<void> {
+  // After a /clear the process goes on under a new id, so the next publish must write.
+  lastPublished = ''
+  activeAgents.clear()
+  if (LIVE_FILE_ID.test(id)) await $.fs.remove(agentFile(home, id)).catch(() => {})
+}
+
+export async function collectClaude($: EngineInterface, home: string, now: number): Promise<LiveRow[]> {
+  const dir = `${home}/${LIVE_DIR}`
+  const files = (await $.fs.list(dir).catch(() => [])).filter(entry => entry.kind === 'file' && LIVE_FILE.test(entry.name))
+  const rows = await Promise.all(files.map(async file => {
+    const path = `${dir}/${file.name}`
+    const age = now - file.mtimeMs
+    if (age > LIVE_KEEP_MS) await $.fs.remove(path).catch(() => {})
+    if (age > LIVE_TTL_MS) return null
+    const session = parse<LiveSession>(await $.fs.read(path).catch(() => ''))
+    return session && typeof session === 'object' ? sessionRow(session) : null
   }))
   return rows.filter(row => row !== null)
 }
