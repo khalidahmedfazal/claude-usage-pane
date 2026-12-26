@@ -10,6 +10,7 @@ Starts far fewer background processes.
 - Fixed: Codex jobs left behind as running no longer start a process check every 5 seconds. A job silent for 5 minutes is checked once; one older than a day is ignored.
 - Fixed: a git refresh runs about 5 git commands instead of 14.
 - Fixed: the changelog warning could misread the first changed file.
+- Fixed: git state is read at most once a minute while a session works and every 10 minutes when idle, and sessions on the same repo share it. Other repos refresh every 10 minutes, and `git fetch` runs once per repo.
 
 ## 2026-12-18 — 1.3.0
 

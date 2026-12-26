@@ -29,7 +29,7 @@ import { FILES_ARGS, filesInput, parseFiles, parseRefList, parseStatus, REFS_ARG
 import type { Refs } from './git.js'
 import { baseName, durationText, MONTHS, pathKey, PERIODS, tokensText } from './ledger.js'
 import type { Period } from './ledger.js'
-import { collectClaude, collectCodex, finishAgent, INPUT, POLL_MS, publishSession, QUEUED, removeSession, RUNNING, setState, startAgent, STATUS_ORDER, STATUS_TEXT } from './live.js'
+import { collectClaude, collectCodex, finishAgent, INPUT, isBusy, POLL_MS, publishSession, QUEUED, removeSession, RUNNING, setState, startAgent, STATUS_ORDER, STATUS_TEXT } from './live.js'
 import { priceNote, prices, refreshPrices } from './prices.js'
 import { codexPercent } from './codex.js'
 import type { CodexLimit, CodexLimits } from './codex.js'
@@ -37,6 +37,7 @@ import { HEAT_GLYPHS, HEAT_TERMINAL_COLOR, heatmap, heatmapSvg, modelRows, recen
 import type { HeatCell, Money, RepoRow } from './repos.js'
 import { claudeHome, runScan, sessionLaunchCwd, sessionTranscript, snapshot } from './scanner.js'
 import type { ScanResult } from './scanner.js'
+import { readShared, writeShared } from './shared.js'
 import { emptyTally, figures, readSession, TTL_1H_MS } from './session.js'
 
 const PANE = 'usage-pane'
@@ -53,10 +54,18 @@ const CLAUDE_LABEL = 'Claude'
 
 const HOUR_MS = 3_600_000
 const WEEK_MS = 7 * 24 * HOUR_MS
-const GIT_REFRESH_MS = 60_000
+const GIT_CHECK_MS = 60_000
+// A reading this old is read again: soon while a session works, seldom when idle. Just under the timers' periods.
+const GIT_WORKING_MS = 55_000
+const GIT_IDLE_MS = 595_000
+const OTHERS_MS = 595_000
+const SHARED_GIT = 'git'
+const SHARED_OTHERS = 'others'
+const SHARED_FETCH = 'fetch'
 const GIT_TIMEOUT_MS = 5_000
 // Background fetch so teammates' new origin branches show; never prompts for a login.
 const FETCH_EVERY_MS = 15 * 60_000
+const FETCH_AGAIN_MS = FETCH_EVERY_MS - 5_000
 const FETCH_TIMEOUT_MS = 60_000
 const FETCH_ARGS = ['fetch', '--prune', '--no-tags', '--quiet', 'origin']
 const NO_PROMPT_ENV = { GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' }
@@ -447,6 +456,7 @@ async function scanNow($: EngineInterface): Promise<void> {
 }
 
 let isReadingOthers = false
+let othersAt = 0
 
 // Git repos from the ledger active lately, newest first; folders gone or no longer repos are skipped.
 // One spare row: the launch repo is dropped at render, as git may not have found it yet.
@@ -454,8 +464,14 @@ async function refreshOthers($: EngineInterface): Promise<void> {
   if (isReadingOthers) return
   isReadingOthers = true
   try {
-    const snap = snapshot()
     const now = await $.clock.now()
+    const shared = await readShared<OtherRepo[]>($, SHARED_OTHERS, '')
+    if (shared && now - shared.at < OTHERS_MS) {
+      if (shared.at !== othersAt) await update($, others, () => shared.value)
+      othersAt = shared.at
+      return
+    }
+    const snap = snapshot()
     const rows: OtherRepo[] = []
     for (const c of recentRepos(snap.ledger, snap.tops, snap.names, now, OTHER_DAYS, null)) {
       if (rows.length > OTHER_REPOS) break
@@ -466,6 +482,10 @@ async function refreshOthers($: EngineInterface): Promise<void> {
       rows.push({ key: c.key, name: c.name, branch, changes: paths.length })
     }
     await update($, others, () => rows)
+    // An empty ledger cost nothing to read, and may only be loading.
+    if (!rows.length) return
+    othersAt = now
+    await writeShared($, SHARED_OTHERS, '', now, rows)
   } finally {
     isReadingOthers = false
   }
@@ -519,10 +539,14 @@ async function fetchOrigin($: EngineInterface): Promise<void> {
   try {
     const root = await repoRoot($, await projectCwd($))
     if (!root) return
+    const now = await $.clock.now()
+    const last = await readShared<null>($, SHARED_FETCH, root)
+    if (last && now - last.at < FETCH_AGAIN_MS) return
+    await writeShared($, SHARED_FETCH, root, now, null)
     const run = await $.process
       .run(['git', ...FETCH_ARGS], { cwd: root, timeoutMs: FETCH_TIMEOUT_MS, env: NO_PROMPT_ENV })
       .catch(() => null)
-    if (run?.exitCode === 0) await refreshGit($)
+    if (run?.exitCode === 0) await refreshGit($, true)
   } finally {
     isFetching = false
   }
@@ -530,7 +554,7 @@ async function fetchOrigin($: EngineInterface): Promise<void> {
 
 async function pickCompare($: EngineInterface, base: string | null, value: string): Promise<void> {
   await update($, compareTo, () => (value === base ? null : value))
-  await refreshGit($)
+  await refreshGit($, true)
 }
 
 function moneyText(m: Money): string {
@@ -585,10 +609,15 @@ async function projectCwd($: EngineInterface): Promise<string> {
   return launchCwd ?? $.session.cwd()
 }
 
-async function refreshGit($: EngineInterface): Promise<void> {
+// When this session last started, stopped or waited: files may have changed since an older reading.
+let workedAt = 0
+let shownGit = ''
+
+// Reuses the newest reading of this repo from any session until it is too old; `isForced` always reads.
+async function refreshGit($: EngineInterface, isForced = false): Promise<void> {
   // A pick during a refresh runs one more, so the rows follow it.
   if (isRefreshing) {
-    isRefreshAgain = true
+    isRefreshAgain ||= isForced
     return
   }
   isRefreshing = true
@@ -596,6 +625,16 @@ async function refreshGit($: EngineInterface): Promise<void> {
     const root = await repoRoot($, await projectCwd($))
     if (!root) {
       await update($, git, () => null)
+      shownGit = ''
+      return
+    }
+    const now = await $.clock.now()
+    const sharedKey = `${root} ${(await read($, compareTo)) ?? ''}`
+    const shared = isForced ? null : await readShared<GitState>($, SHARED_GIT, sharedKey)
+    if (shared && now - shared.at < (isBusy() || workedAt > shared.at ? GIT_WORKING_MS : GIT_IDLE_MS)) {
+      const shown = `${sharedKey} ${shared.at}`
+      if (shown !== shownGit) await update($, git, () => shared.value)
+      shownGit = shown
       return
     }
     const refs = parseRefList((await gitOut($, root, REFS_ARGS)) ?? '')
@@ -629,12 +668,14 @@ async function refreshGit($: EngineInterface): Promise<void> {
       handoff,
     }
     await update($, git, () => state)
+    shownGit = `${sharedKey} ${now}`
+    await writeShared($, SHARED_GIT, sharedKey, now, state)
   } finally {
     isRefreshing = false
   }
   if (isRefreshAgain) {
     isRefreshAgain = false
-    await refreshGit($)
+    await refreshGit($, true)
   }
 }
 
@@ -766,7 +807,7 @@ export const register: Register = on => {
       void refreshSession($)
     })
     void refreshGit($)
-    $.clock.every(GIT_REFRESH_MS, () => void refreshGit($))
+    $.clock.every(GIT_CHECK_MS, () => void refreshGit($))
     void fetchOrigin($)
     $.clock.every(FETCH_EVERY_MS, () => void fetchOrigin($))
     void scanNow($)
@@ -803,6 +844,7 @@ export const register: Register = on => {
 
   on('session.state', async ($, e, next) => {
     setState(e)
+    workedAt = await $.clock.now()
     const home = claudeHome($)
     if (home) void refreshLive($, home).catch(() => {})
     return next(e)

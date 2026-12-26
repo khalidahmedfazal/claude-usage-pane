@@ -9,6 +9,8 @@ Last verified: 2026-12-26
 | `~/.claude/usage-pane/ledger-YYYY-MM.json` | Per-day, per-repo tokens and time spans |
 | `~/.claude/usage-pane/scan.json` | Scan state: offsets, recent responses, git repo list, names, repo remotes, newest Codex limits, newest Codex session per repo |
 | `~/.claude/usage-pane/scan.lock` | Which session is scanning, with a heartbeat |
+| `~/.claude/usage-pane/shared-*.json` | Newest git state per repo, other repos, and last `git fetch`, reused by every session |
+| `~/.claude/usage-pane/live-agents-<session-id>.json` | A running session's state, see [Live activity](live-activity.md) |
 
 - The mod also keeps session cost history and fetched prices in `$.store`, which survives sessions.
 - Read only: Claude transcripts (`~/.claude/projects`) and Codex rollouts (`~/.codex/sessions`; archived `.zst` sessions are skipped).
@@ -29,10 +31,14 @@ Last verified: 2026-12-26
 | What | Every |
 |---|---|
 | Transcript and Codex rollout scan, Codex limits | 2 min |
-| Git state (branch, changes, other repos) | 1 min |
-| `git fetch` of the launch repo | 15 min |
+| Git state of the launch repo, while the session works | 1 min |
+| Git state of the launch repo, when idle | 10 min |
+| Other repos | 10 min |
+| `git fetch` of the launch repo, once for all sessions | 15 min |
 | Clock-driven redraw | 1 min |
 | Price list | 24 h (120 s timeout, retry after 1 h on failure) |
+
+A session reuses a reading another session made on the same repo while it is fresh. Picking a branch to compare always reads.
 
 ## Git commands per refresh
 

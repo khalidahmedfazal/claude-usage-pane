@@ -137,6 +137,10 @@ async function codexRow($: EngineInterface, home: string, job: CodexJob, workspa
   }
 }
 
+export function isBusy(): boolean {
+  return ownState?.status === BUSY
+}
+
 export function setState(state: SessionState): void {
   ownState = state
 }
