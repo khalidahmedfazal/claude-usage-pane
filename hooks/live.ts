@@ -13,14 +13,16 @@ const LIVE_FILE = /^live-agents-[a-z0-9-]{1,80}\.json$/i
 // Claude Code's own record per running session; only the name is read, and it is undocumented.
 const SESSIONS_DIR = 'sessions'
 const SESSION_FILE = /^\d+\.json$/
+// A Codex job is alive while its state or log keeps changing; a silent one gets a pid check, a day-old one is dropped.
+const JOB_QUIET_MS = 5 * 60_000
+const JOB_MAX_MS = 24 * 3_600_000
 const CODEX_STATE_DIR = 'plugins/data/codex-openai-codex/state'
 const LIVE_FILE_ID = /^[a-z0-9-]{1,80}$/i
+// The mod API has no pid check.
+const DEAD_EXIT = 3
 const PID_PROBE = `
-const live = process.argv.slice(1).filter(pid => {
-  try { process.kill(Number(pid), 0); return true }
-  catch (error) { return error.code === 'EPERM' }
-})
-console.log(JSON.stringify(live))
+try { process.kill(Number(process.argv[1]), 0) }
+catch (error) { if (error.code !== 'EPERM') process.exit(${DEAD_EXIT}) }
 `
 
 export const INPUT = 'input'
@@ -49,6 +51,7 @@ type CodexJob = {
   createdAt?: string
   updatedAt?: string
   completedAt?: string
+  logFile?: string
 }
 type CodexState = { version?: number; jobs?: CodexJob[] }
 
@@ -87,22 +90,42 @@ function sessionRow(session: LiveSession): LiveRow | null {
   }
 }
 
-function codexRow(job: CodexJob, workspace: string, now: number, livePids: Set<string> | null): LiveRow | null {
+// By job and pid: false is final, true is asked again after JOB_QUIET_MS.
+const pidChecks = new Map<string, { isAlive: boolean; at: number }>()
+
+async function isPidAlive($: EngineInterface, home: string, job: CodexJob, now: number): Promise<boolean> {
+  if (!job.pid || !Number.isSafeInteger(job.pid) || job.pid < 0) return false
+  const key = `${job.id}/${job.pid}`
+  const known = pidChecks.get(key)
+  if (known && (!known.isAlive || now - known.at < JOB_QUIET_MS)) return known.isAlive
+  const result = await $.process.run(['node', '-e', PID_PROBE, String(job.pid)], { cwd: home, timeoutMs: READ_TIMEOUT_MS }).catch(() => null)
+  // Only the probe's own answer means dead; a probe that failed to run is asked again.
+  const isAlive = result?.exitCode !== DEAD_EXIT
+  pidChecks.set(key, { isAlive, at: now })
+  return isAlive
+}
+
+async function activeStatus($: EngineInterface, home: string, job: CodexJob, changedAt: number, now: number): Promise<LiveRow['status'] | null> {
+  const status = job.status === QUEUED ? QUEUED : RUNNING
+  if (now - changedAt < JOB_QUIET_MS) return status
+  if (!(now - changedAt < JOB_MAX_MS)) return null
+  const log = job.logFile ? await $.fs.stat(job.logFile).catch(() => null) : null
+  const quiet = now - Math.max(changedAt, log?.mtimeMs ?? 0)
+  if (quiet < JOB_QUIET_MS || await isPidAlive($, home, job, now)) return status
+  return quiet < JOB_QUIET_MS + RECENT_MS ? STOPPED : null
+}
+
+async function codexRow($: EngineInterface, home: string, job: CodexJob, workspace: string, now: number): Promise<LiveRow | null> {
   if (typeof job.id !== 'string' || !job.id) return null
-  const age = now - Date.parse(job.completedAt ?? job.updatedAt ?? job.createdAt ?? '')
-  const active = job.status === RUNNING || job.status === QUEUED
-  let status: LiveRow['status']
-  if (active && job.pid && livePids?.has(String(job.pid))) {
-    status = job.status === QUEUED ? QUEUED : RUNNING
-  } else {
-    if (!(age >= 0 && age < RECENT_MS)) return null
-    if (active && (livePids === null || !job.pid)) status = job.status === QUEUED ? QUEUED : RUNNING
-    else if (active) status = STOPPED
-    else if (job.status === 'completed') status = DONE
-    else if (job.status === FAILED) status = FAILED
-    else if (job.status === 'cancelled') status = STOPPED
-    else return null
-  }
+  const changedAt = Date.parse(job.completedAt ?? job.updatedAt ?? job.createdAt ?? '')
+  const age = now - changedAt
+  let status: LiveRow['status'] | null = null
+  if (job.status === RUNNING || job.status === QUEUED) status = await activeStatus($, home, job, changedAt, now)
+  else if (!(age >= 0 && age < RECENT_MS)) return null
+  else if (job.status === 'completed') status = DONE
+  else if (job.status === FAILED) status = FAILED
+  else if (job.status === 'cancelled') status = STOPPED
+  if (!status) return null
   const phase = job.phase === 'finalizing' && status === RUNNING ? 'Finalizing' : ''
   const task = job.kind === 'review' ? 'Review' : job.kind === 'adversarial-review' ? 'Adversarial review' : 'Task'
   return {
@@ -174,16 +197,8 @@ export async function collectCodex($: EngineInterface, home: string, now: number
       : []
     return { name: entry.name, jobs }
   }))
-  const pids = new Set(workspaces.flatMap(({ jobs }) => jobs
-    .filter(job => (job.status === RUNNING || job.status === QUEUED) && job.pid && Number.isSafeInteger(job.pid) && job.pid > 0)
-    .map(job => String(job.pid))))
-  let livePids: Set<string> | null = null
-  if (pids.size) {
-    const result = await $.process.run(['node', '-e', PID_PROBE, ...pids], { cwd: home, timeoutMs: READ_TIMEOUT_MS }).catch(() => null)
-    const pidsFound = result?.exitCode === 0 ? parse<string[]>(result.stdout) : null
-    if (Array.isArray(pidsFound)) livePids = new Set(pidsFound)
-  }
-  return workspaces.flatMap(({ name, jobs }) => jobs.map(job => codexRow(job, name, now, livePids))).filter(row => row !== null)
+  const rows = await Promise.all(workspaces.flatMap(({ name, jobs }) => jobs.map(job => codexRow($, home, job, name, now))))
+  return rows.filter(row => row !== null)
 }
 
 // AI-drafted, unreviewed (2026-12-18)

@@ -69,8 +69,7 @@ test('live strip prioritizes a remote approval and clears closed sessions and ol
   })
   on('process.run', (_, e) => {
     ran.push(e.argv)
-    const stdout = e.argv[0] === 'node' ? '["42"]' : ''
-    return { value: { exitCode: stdout ? 0 : 1, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+    return { value: { exitCode: 1, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
   })
 
   await $.session.start({ cwd: '/', surface: null, isInteractive: false })
@@ -108,5 +107,57 @@ test('live strip prioritizes a remote approval and clears closed sessions and ol
 
   await $.session.end({ reason: 'other', sessionId: OWN, resume: { id: OWN } })
   expect(live.has(`live-agents-${OWN}.json`)).toBe(false)
+  await ui.unmount()
+})
+
+test('a quiet Codex job gets one pid check, a dead one never again, a day-old one none', async ($, on) => {
+  const clock = mock.clock(on)
+  await clock.set(NOW)
+  const MINUTE = 60_000
+  const HOUR = 60 * MINUTE
+  const checked: string[] = []
+  const job = (id: string, pid: number, ageMs: number) =>
+    ({ id, kind: 'task', workspaceRoot: `/projects/${id}`, status: 'running', pid, updatedAt: new Date(NOW - ageMs).toISOString(), logFile: `/logs/${id}.log` })
+  const jobs = [job('fresh', 1, 0), job('logging', 2, 30 * MINUTE), job('thinking', 3, 30 * MINUTE), job('killed', 4, 6 * MINUTE), job('forgotten', 5, 72 * HOUR)]
+
+  on('command.register', (_, e) => ({ value: { command: e.name } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('ui.status', () => ({ value: undefined }))
+  on('session.id', () => ({ value: OWN }))
+  on('session.cwd', () => ({ value: '/' }))
+  on('session.info', () => ({ value: { transcriptPath: '' } }))
+  on('session.usage', () => ({ value: { startedAt: NOW, context: { window: 1000 }, rateLimits: [] } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('fs.list', (_, e) => ({ value: slashes(e.path).endsWith('/codex-openai-codex/state') ? [{ name: 'workspace', kind: 'dir', size: 0, mtimeMs: 0, isLink: false }] : [] }))
+  on('fs.exists', () => ({ value: false }))
+  on('fs.stat', (_, e) => {
+    const isLogging = slashes(e.path).endsWith('/logs/logging.log')
+    return { value: { kind: 'file', size: 1, mtimeMs: isLogging ? clock.now() : NOW - HOUR, isLink: false, version: 1 } }
+  })
+  on('fs.write', () => ({ value: undefined }))
+  on('fs.read', (_, e) => ({ value: slashes(e.path).endsWith('/workspace/state.json') ? JSON.stringify({ version: 1, jobs }) : '' }))
+  on('process.run', (_, e) => {
+    const pid = e.argv[0] === 'node' ? (e.argv.at(-1) ?? '') : ''
+    if (pid) checked.push(pid)
+    return { value: { exitCode: pid === '3' ? 0 : pid ? 3 : 1, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+  })
+
+  await $.session.start({ cwd: '/', surface: null, isInteractive: true })
+  const ui = await $.ui.mount({ ...BAND, surface: 'vscode' })
+  await clock.advance(5_000)
+  await ui.press({ key: 'live-details' })
+  for (const id of ['fresh', 'logging', 'thinking']) {
+    expect(await ui.find({ type: 'Text', text: new RegExp(`Running · Codex · Task · ${id}`) })).toBeDefined()
+  }
+  expect(await ui.find({ type: 'Text', text: /Stopped · Codex · Task · killed/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /forgotten/ })).toBeUndefined()
+
+  await clock.advance(4 * MINUTE)
+  expect([...checked].sort()).toEqual(['3', '4'])
+  expect(await ui.find({ type: 'Text', text: /killed/ })).toBeUndefined()
+  await clock.advance(2 * MINUTE)
+  expect(checked.filter(pid => pid === '3').length).toBe(2)
+  expect(checked.filter(pid => pid === '4').length).toBe(1)
+  expect(checked).not.toContain('5')
   await ui.unmount()
 })

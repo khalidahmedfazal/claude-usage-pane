@@ -7,6 +7,7 @@
 Starts far fewer background processes.
 
 - Fixed: the activity strip no longer runs `claude agents` every 5 seconds. Each session writes its own state and the strip reads those files. Sessions without the mod no longer show.
+- Fixed: Codex jobs left behind as running no longer start a process check every 5 seconds. A job silent for 5 minutes is checked once; one older than a day is ignored.
 
 ## 2026-12-18 — 1.3.0
 
