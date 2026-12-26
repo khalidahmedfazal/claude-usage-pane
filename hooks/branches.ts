@@ -11,9 +11,9 @@ export const UNRELEASED_UNMERGED: Unreleased = 'unmerged'
 export const ALERT_COLOR = '#D97706'
 
 // One line per branch: name, commit time, `ahead behind` vs the compared branch, upstream track,
-// and with a release marker `ahead behind` vs that commit.
-export function branchFormat(compareTo: string, marker: string | null): string {
-  const release = marker ? `%09%(ahead-behind:${marker})` : ''
+// and with a release marker `ahead behind` vs that commit and vs the base.
+export function branchFormat(compareTo: string, marker: string | null, base: string): string {
+  const release = marker ? `%09%(ahead-behind:${marker})%09%(ahead-behind:${base})` : ''
 
   return `%(refname:short)%09%(committerdate:unix)%09%(ahead-behind:${compareTo})%09%(upstream:track,nobracket)${release}`
 }
@@ -66,6 +66,15 @@ function parseRefs(out: string): RefLine[] {
   return lines
     .map(r => ({ ...r, isRemoteOnly: r.name.startsWith(REMOTE_PREFIX) }))
     .filter(r => !r.isRemoteOnly || !locals.has(r.name.slice(REMOTE_PREFIX.length)))
+}
+
+// Branches with no commit of their own past the base; empty without a release marker, when nothing asks.
+export function mergedNames(out: string): string[] {
+  return out
+    .split('\n')
+    .map(line => line.split('\t'))
+    .filter(columns => columns[5] !== undefined && firstNumber(columns[5]) === 0)
+    .map(columns => columns[0] ?? '')
 }
 
 // The full ref of a branch name as the rows show it.

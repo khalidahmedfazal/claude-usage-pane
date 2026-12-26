@@ -20,10 +20,13 @@ import {
   branchChoices,
   branchFormat,
   branchRef,
+  mergedNames,
   parseBranches,
   UNRELEASED_MERGED,
   unreleasedCount,
 } from './branches.js'
+import { FILES_ARGS, filesInput, parseFiles, parseRefList, parseStatus, REFS_ARGS, STATUS_ARGS } from './git.js'
+import type { Refs } from './git.js'
 import { baseName, durationText, MONTHS, pathKey, PERIODS, tokensText } from './ledger.js'
 import type { Period } from './ledger.js'
 import { collectClaude, collectCodex, finishAgent, INPUT, POLL_MS, publishSession, QUEUED, removeSession, RUNNING, setState, startAgent, STATUS_ORDER, STATUS_TEXT } from './live.js'
@@ -57,10 +60,6 @@ const FETCH_EVERY_MS = 15 * 60_000
 const FETCH_TIMEOUT_MS = 60_000
 const FETCH_ARGS = ['fetch', '--prune', '--no-tags', '--quiet', 'origin']
 const NO_PROMPT_ENV = { GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' }
-// Background status must not take index.lock from a session that is committing.
-const STATUS_ARGS = ['--no-optional-locks', 'status', '--porcelain']
-const BASE_FALLBACKS = ['master', 'main']
-const ORIGIN_PREFIX = /^origin\//
 const TICK_MS = 60_000
 // Cache line turns to a warning in the last fifth of its life.
 const CACHE_SOON_SHARE = 0.2
@@ -105,6 +104,7 @@ const KEY_PREV = 'repos-prev'
 const KEY_NEXT = 'repos-next'
 const KEY_MORE = 'repos-more'
 
+const GIT_DIR = '.git'
 const CHANGELOG = 'CHANGELOG.md'
 const RELEASE_MARKER = '.release-marker'
 const ALERT_DOT = '●'
@@ -317,53 +317,86 @@ function bump(version: string, feats: number, fixes: number): string | null {
   return null
 }
 
-async function gitOut($: EngineInterface, cwd: string, args: string[]): Promise<string | null> {
-  const run = await $.process.run(['git', ...args], { cwd, timeoutMs: GIT_TIMEOUT_MS }).catch(() => null)
+// Untrimmed at the front: a status line starts with a space.
+async function gitOut($: EngineInterface, cwd: string, args: string[], stdin?: string): Promise<string | null> {
+  const run = await $.process.run(['git', ...args], { cwd, stdin, timeoutMs: GIT_TIMEOUT_MS }).catch(() => null)
 
-  return run && run.exitCode === 0 ? run.stdout.trim() : null
+  return run && run.exitCode === 0 ? run.stdout.trimEnd() : null
 }
 
 async function readText($: EngineInterface, path: string): Promise<string | null> {
   return (await $.fs.exists(path)) ? (await $.fs.read(path)).trim() : null
 }
 
-// The base branch's committed copy, so a checked-out feature branch's stale markers don't show.
-async function readCommitted($: EngineInterface, root: string, base: string | null, path: string): Promise<string | null> {
-  return base ? gitOut($, root, ['show', `${base}:${path}`]) : readText($, `${root}/${path}`)
+// The base branch's committed copies, so a checked-out feature branch's stale markers don't show.
+async function readCommitted($: EngineInterface, root: string, base: string | null, paths: string[]): Promise<Map<string, string>> {
+  if (base) return parseFiles((await gitOut($, root, FILES_ARGS, filesInput(base, paths))) ?? '', paths)
+  const texts = await Promise.all(paths.map(async path => [path, await readText($, `${root}/${path}`)] as const))
+
+  return new Map(texts.filter((found): found is readonly [string, string] => found[1] !== null))
 }
 
-async function readRelease($: EngineInterface, root: string, base: string | null): Promise<Release | null> {
-  const marker = await readCommitted($, root, base, RELEASE_MARKER)
+// Only versionFile is read from the config.
+function versionFileOf(config: string | undefined): string | null {
+  try {
+    const parsed: unknown = config ? JSON.parse(config) : null
+
+    return parsed && typeof parsed === 'object' && 'versionFile' in parsed && typeof parsed.versionFile === 'string'
+      ? parsed.versionFile
+      : null
+  } catch {
+    return null
+  }
+}
+
+// Per repo: the version file named last time, so it is read along with the markers.
+const versionFiles = new Map<string, string>()
+
+async function readReleaseFiles($: EngineInterface, root: string, base: string | null): Promise<Map<string, string>> {
+  const known = versionFiles.get(root)
+  const files = await readCommitted($, root, base, [RELEASE_MARKER, RELEASE_CONFIG, ANNOUNCE_MARKER, ...(known ? [known] : [])])
+  const named = versionFileOf(files.get(RELEASE_CONFIG))
+  if (named && named !== known) {
+    versionFiles.set(root, named)
+    for (const [path, text] of await readCommitted($, root, base, [named])) files.set(path, text)
+  }
+
+  return files
+}
+
+// Per repo: the commit subjects since the marker, read again only when either end moves.
+const releaseLogs = new Map<string, { range: string; log: string }>()
+
+async function readReleaseLog($: EngineInterface, root: string, marker: string, refs: Refs): Promise<string> {
+  const range = `${marker}..${refs.baseCommit}`
+  const known = releaseLogs.get(root)
+  if (refs.baseCommit && known?.range === range) return known.log
+  const log = await gitOut($, root, ['log', '--no-merges', '--format=%s', `${marker}..${refs.base ?? 'HEAD'}`])
+  if (log !== null && refs.baseCommit) releaseLogs.set(root, { range, log })
+
+  return log ?? ''
+}
+
+async function readRelease($: EngineInterface, root: string, refs: Refs, files: Map<string, string>): Promise<Release | null> {
+  const marker = files.get(RELEASE_MARKER)
   if (!marker) return null
 
-  const log = (await gitOut($, root, ['log', '--no-merges', '--format=%s', `${marker}..${base ?? 'HEAD'}`])) ?? ''
-  const subjects = log.split('\n').filter(Boolean)
+  const subjects = (await readReleaseLog($, root, marker, refs)).split('\n').filter(Boolean)
   const feats = subjects.filter(s => FEAT_SUBJECT.test(s)).length
   const fixes = subjects.filter(s => FIX_SUBJECT.test(s)).length
 
-  // Only versionFile is read from the config.
-  const config = await readCommitted($, root, base, RELEASE_CONFIG)
-  let versionFile: string | null = null
-  try {
-    const parsed: unknown = config ? JSON.parse(config) : null
-    if (parsed && typeof parsed === 'object' && 'versionFile' in parsed && typeof parsed.versionFile === 'string') {
-      versionFile = parsed.versionFile
-    }
-  } catch {
-    versionFile = null
-  }
-  const versionText = versionFile ? await readCommitted($, root, base, versionFile) : null
+  const versionText = files.get(versionFileOf(files.get(RELEASE_CONFIG)) ?? '')
   const version = versionText
     ? (VERSION_PATTERNS.map(p => p.exec(versionText)?.[1]).find(Boolean) ?? null)
     : null
-  const announced = await readCommitted($, root, base, ANNOUNCE_MARKER)
+  const announced = files.get(ANNOUNCE_MARKER)
 
   return {
     feats,
     fixes,
     version,
     nextVersion: version ? bump(version, feats, fixes) : null,
-    isAnnounced: version && announced !== null ? announced === version : null,
+    isAnnounced: version && announced !== undefined ? announced === version : null,
   }
 }
 
@@ -427,12 +460,10 @@ async function refreshOthers($: EngineInterface): Promise<void> {
     for (const c of recentRepos(snap.ledger, snap.tops, snap.names, now, OTHER_DAYS, null)) {
       if (rows.length > OTHER_REPOS) break
       if (!(await $.fs.exists(c.key).catch(() => false))) continue
-      const [branch, porcelain] = await Promise.all([
-        gitOut($, c.key, ['branch', '--show-current']),
-        gitOut($, c.key, STATUS_ARGS),
-      ])
-      if (porcelain === null) continue
-      rows.push({ key: c.key, name: c.name, branch: branch || null, changes: porcelain.split('\n').filter(Boolean).length })
+      const out = await gitOut($, c.key, STATUS_ARGS)
+      if (out === null) continue
+      const { branch, paths } = parseStatus(out)
+      rows.push({ key: c.key, name: c.name, branch, changes: paths.length })
     }
     await update($, others, () => rows)
   } finally {
@@ -458,34 +489,18 @@ async function refreshSession($: EngineInterface): Promise<void> {
   }
 }
 
-// origin's HEAD branch when it exists locally, else master or main.
-async function baseBranch($: EngineInterface, root: string): Promise<string | null> {
-  const head = await gitOut($, root, ['symbolic-ref', '--short', 'refs/remotes/origin/HEAD'])
-  const names = [head?.replace(ORIGIN_PREFIX, ''), ...BASE_FALLBACKS].filter((n): n is string => Boolean(n))
-  for (const name of names) {
-    if ((await gitOut($, root, ['rev-parse', '--verify', '--quiet', `refs/heads/${name}`])) !== null) return name
-  }
-
-  return null
-}
-
 type BranchView = { compareTo: string; choices: string[]; branches: BranchRow[]; unreleased: number }
 
 // Rows counted against the picked branch; a picked branch since deleted falls back to the base.
-async function readBranches($: EngineInterface, root: string, base: string): Promise<BranchView> {
+async function readBranches($: EngineInterface, root: string, base: string, names: Set<string>, marker: string | null): Promise<BranchView> {
   const picked = await read($, compareTo)
-  const exists =
-    picked !== null && (await gitOut($, root, ['rev-parse', '--verify', '--quiet', branchRef(picked)])) !== null
+  const exists = picked !== null && names.has(branchRef(picked))
   if (picked !== null && !exists) await update($, compareTo, () => null)
   const ref = exists && picked ? picked : base
 
   // Release state is always against the base and its marker, whatever the comparison.
-  const marker = await readCommitted($, root, base, RELEASE_MARKER)
-  const [refs, merged] = await Promise.all([
-    gitOut($, root, ['for-each-ref', '--sort=-committerdate', `--format=${branchFormat(ref, marker)}`, ...BRANCH_REFS]),
-    marker ? gitOut($, root, ['for-each-ref', '--merged', base, '--format=%(refname:short)', ...BRANCH_REFS]) : null,
-  ])
-  const mergedIntoBase = (merged ?? '').split('\n').filter(Boolean)
+  const refs = await gitOut($, root, ['for-each-ref', '--sort=-committerdate', `--format=${branchFormat(ref, marker, base)}`, ...BRANCH_REFS])
+  const mergedIntoBase = mergedNames(refs ?? '')
   const since = (await $.clock.now()) - BRANCH_DAYS * 24 * HOUR_MS
 
   return {
@@ -502,7 +517,7 @@ async function fetchOrigin($: EngineInterface): Promise<void> {
   if (isFetching) return
   isFetching = true
   try {
-    const root = await gitOut($, await projectCwd($), ['rev-parse', '--show-toplevel'])
+    const root = await repoRoot($, await projectCwd($))
     if (!root) return
     const run = await $.process
       .run(['git', ...FETCH_ARGS], { cwd: root, timeoutMs: FETCH_TIMEOUT_MS, env: NO_PROMPT_ENV })
@@ -547,6 +562,18 @@ function scanText(scan: ScanResult | string | null): string {
 ${priceNote()}`
 }
 
+// Folder -> its repo's top folder; a folder outside a repo is asked again.
+const repoRoots = new Map<string, string>()
+
+async function repoRoot($: EngineInterface, cwd: string): Promise<string | null> {
+  const known = repoRoots.get(cwd)
+  if (known && (await $.fs.exists(`${known}/${GIT_DIR}`).catch(() => false))) return known
+  const root = await gitOut($, cwd, ['rev-parse', '--show-toplevel'])
+  if (root) repoRoots.set(cwd, root)
+
+  return root || null
+}
+
 let isRefreshing = false
 let isRefreshAgain = false
 let launchCwd: string | null = null
@@ -566,26 +593,24 @@ async function refreshGit($: EngineInterface): Promise<void> {
   }
   isRefreshing = true
   try {
-    const cwd = await projectCwd($)
-    const root = await gitOut($, cwd, ['rev-parse', '--show-toplevel'])
+    const root = await repoRoot($, await projectCwd($))
     if (!root) {
       await update($, git, () => null)
       return
     }
-    const base = await baseBranch($, root)
-    const [branch, porcelain, ahead, hasChangelog, release, handoff, branches] = await Promise.all([
-      gitOut($, root, ['branch', '--show-current']),
+    const refs = parseRefList((await gitOut($, root, REFS_ARGS)) ?? '')
+    const { base } = refs
+    const [status, hasChangelog, handoff, files] = await Promise.all([
       gitOut($, root, STATUS_ARGS),
-      gitOut($, root, ['rev-list', '--count', '@{u}..HEAD']),
       $.fs.exists(`${root}/${CHANGELOG}`),
-      readRelease($, root, base),
       readHandoff($, root),
-      base ? readBranches($, root, base) : null,
+      readReleaseFiles($, root, base),
     ])
-    const paths = (porcelain ?? '')
-      .split('\n')
-      .filter(Boolean)
-      .map(line => line.slice(3))
+    const [release, branches] = await Promise.all([
+      readRelease($, root, refs, files),
+      base ? readBranches($, root, base, refs.names, files.get(RELEASE_MARKER) || null) : null,
+    ])
+    const { branch, unpushed, paths } = parseStatus(status ?? '')
     const others = paths.filter(p => p !== CHANGELOG)
 
     const state: GitState = {
@@ -596,9 +621,9 @@ async function refreshGit($: EngineInterface): Promise<void> {
       choices: branches?.choices ?? [],
       branches: branches?.branches ?? [],
       unreleased: branches?.unreleased ?? 0,
-      branch: branch || null,
+      branch,
       uncommitted: paths.length,
-      unpushed: ahead === null ? null : Number(ahead),
+      unpushed,
       isChangelogStale: hasChangelog && others.length > 0 && others.length === paths.length,
       release,
       handoff,

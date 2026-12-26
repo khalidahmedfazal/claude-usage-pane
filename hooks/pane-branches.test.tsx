@@ -14,7 +14,13 @@ const KEY_TOGGLE = 'repo-branches'
 const KEY_COMPARE = 'repo-compare'
 const MERGED = 'fix/merged'
 const MARKER = 'rel123'
-const MARKER_FILE = `${BASE}:.release-marker`
+const REFS_LIST = [
+  `refs/heads/${BASE}\tabc\t`,
+  `refs/heads/${PICKED}\tdef\t`,
+  `refs/remotes/origin/HEAD\tabc\trefs/remotes/origin/${BASE}`,
+  `refs/remotes/${TEAMMATE}\tfed\t`,
+].join('\n')
+const FILES = `m1 blob ${MARKER.length}\n${MARKER}\n${BASE}:.release-config.json missing\n${BASE}:.announce-marker missing\n`
 
 const PANE = {
   plugin: 'usage-pane',
@@ -107,21 +113,14 @@ function engine(on: On, ran: string[][]): void {
     ran.push(args)
     const [cmd, ...rest] = args
     if (cmd === 'rev-parse' && rest[0] === '--show-toplevel') return ok(ROOT)
-    if (cmd === 'rev-parse' && rest[0] === '--verify') {
-      const known = [`refs/heads/${BASE}`, `refs/heads/${PICKED}`, `refs/remotes/${TEAMMATE}`]
-
-      return known.some(r => rest.includes(r)) ? ok('abc') : FAIL
-    }
-    if (cmd === 'branch' && rest[0] === '--show-current') return ok('feature/his')
-    if (cmd === 'status') return ok('')
-    if (cmd === 'rev-list') return ok('0')
-    if (cmd === 'show' && rest[0] === MARKER_FILE) return ok(MARKER)
+    if (cmd === '--no-optional-locks' && rest[0] === 'status') return ok('## feature/his...origin/feature/his [ahead 1]')
+    if (cmd === 'cat-file') return e.init?.stdin?.startsWith(`${BASE}:.release-marker\n`) ? ok(FILES) : FAIL
     if (cmd === 'log') return ok('feat: add schedules\nchore: docs')
-    if (cmd === 'for-each-ref' && rest.includes('--merged')) return ok(MERGED_INTO_BASE.join('\n'))
+    if (cmd === 'for-each-ref' && rest.some(a => a.includes('%(symref)'))) return ok(REFS_LIST)
     if (cmd === 'for-each-ref') {
-      const ref = Object.keys(REFS).find(r => rest.some(a => a.includes(`ahead-behind:${r})`)))
+      const ref = Object.keys(REFS).find(r => rest.some(a => a.includes(`ahead-behind:${r})%09%(upstream`)))
       const withRelease = rest.some(a => a.includes(`ahead-behind:${MARKER})`))
-      const lines = (ref ? (REFS[ref] ?? []) : []).map(l => (withRelease ? `${l}\t${RELEASE[l.split('\t')[0] ?? '']}` : l))
+      const lines = (ref ? (REFS[ref] ?? []) : []).map(l => (withRelease ? `${l}\t${RELEASE[l.split('\t')[0] ?? '']}\t${MERGED_INTO_BASE.includes(l.split('\t')[0] ?? '') ? '0 1' : '2 1'}` : l))
 
       return ref ? ok(lines.join('\n')) : FAIL
     }
@@ -146,6 +145,8 @@ test('BRANCHES compares against master by default and against a picked branch on
     const figures = async (match: RegExp) => (await ui.find({ type: 'Text', text: match }))?.text
 
     // Default: master preselected, the dropdown lists it first, then recent branches newest first.
+    // The first git reading runs on its own after session.start.
+    for (let i = 0; i < 100 && !(await ui.find({ key: KEY_COMPARE })); i++) await new Promise(r => setTimeout(r, 10))
     const select = await ui.find({ key: KEY_COMPARE })
     expect(select?.props.value).toBe(BASE)
     expect(select?.props.options).toEqual([

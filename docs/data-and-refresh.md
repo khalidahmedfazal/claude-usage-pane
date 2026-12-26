@@ -1,6 +1,6 @@
 # Data and refresh
 
-Last verified: 2026-12-16
+Last verified: 2026-12-26
 
 ## Files written
 
@@ -33,6 +33,16 @@ Last verified: 2026-12-16
 | `git fetch` of the launch repo | 15 min |
 | Clock-driven redraw | 1 min |
 | Price list | 24 h (120 s timeout, retry after 1 h on failure) |
+
+## Git commands per refresh
+
+| Command | Gives |
+|---|---|
+| `for-each-ref` | Base branch and branch names |
+| `status --porcelain --branch` | Branch, changes, commits to push |
+| `cat-file --batch` | Release marker, config, version file and announce marker |
+| `for-each-ref` with `ahead-behind` | Branch rows and release state |
+| `log` | Commit subjects since the release; only when the base or the marker moved |
 
 ## Network
 
