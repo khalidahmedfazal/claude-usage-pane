@@ -866,7 +866,6 @@ export const register: Register = on => {
     return next(e)
   })
 
-  // AI-drafted, unreviewed (2026-12-18)
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     // VS Code attaches its render surface after session.start.
     liveSurface = true

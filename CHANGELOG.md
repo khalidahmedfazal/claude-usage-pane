@@ -2,8 +2,6 @@
 
 ## 2026-12-26 — 1.3.1
 
-<!-- AI-drafted, unreviewed (2026-12-26) -->
-
 Starts far fewer background processes.
 
 - Fixed: the activity strip no longer runs `claude agents` every 5 seconds. Each session writes its own state and the strip reads those files. Sessions without the mod no longer show.
@@ -13,8 +11,6 @@ Starts far fewer background processes.
 - Fixed: git state is read at most once a minute while a session works and every 10 minutes when idle, and sessions on the same repo share it. Other repos refresh every 10 minutes, and `git fetch` runs once per repo.
 
 ## 2026-12-18 — 1.3.0
-
-<!-- AI-drafted, unreviewed (2026-12-18) -->
 
 - Added an activity strip above the input for Claude sessions, running subagents, and Codex jobs launched by Claude.
 - Sessions waiting for an approval or answer appear first.

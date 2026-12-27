@@ -2,8 +2,6 @@
 
 Last verified: 2026-12-26
 
-<!-- AI-drafted, unreviewed (2026-12-26) -->
-
 The strip appears above the input in Claude Code. Select **Show activity** to see local sessions, running subagent counts, and Codex jobs across projects. Answer questions and approvals in their original session.
 
 | Source | What the strip shows |

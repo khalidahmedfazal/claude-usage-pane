@@ -2,8 +2,6 @@
 
 Last verified: 2026-12-26
 
-<!-- AI-drafted, unreviewed (2026-12-26) -->
-
 ## Files written
 
 | Path | Holds |

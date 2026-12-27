@@ -205,7 +205,6 @@ export async function collectCodex($: EngineInterface, home: string, now: number
   return rows.filter(row => row !== null)
 }
 
-// AI-drafted, unreviewed (2026-12-18)
 export const STATUS_TEXT = {
   [INPUT]: 'Needs input',
   [RUNNING]: 'Running',
